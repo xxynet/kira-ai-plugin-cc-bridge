@@ -1,0 +1,123 @@
+{
+  "allowed_sessions": {
+    "name": "Allowed Sessions",
+    "type": "list",
+    "default": [],
+    "hint": "Sessions allowed to run local coding agents, formatted as <adapter_name>:<gm/dm>:<session_id>. Use * only when every chat is trusted.",
+    "locales": {
+      "zh": {"name": "允许的会话", "hint": "允许运行本地代码代理的会话，格式为 <adapter_name>:<gm/dm>:<session_id>；仅在所有聊天都可信时才使用 *。"}
+    }
+  },
+  "workspace_path": {
+    "name": "Workspace Path",
+    "type": "string",
+    "default": "data/coding_workspace",
+    "hint": "The only directory exposed to the coding agent. Use data/... for a KiraAI data directory, or configure an explicit absolute project path.",
+    "locales": {
+      "zh": {"name": "工作目录", "hint": "代码代理唯一可访问的目录。使用 data/... 指向 KiraAI 数据目录，或明确配置项目的绝对路径。"}
+    }
+  },
+  "max_turns": {
+    "name": "Maximum Agent Turns",
+    "type": "integer",
+    "default": 8,
+    "min": 1,
+    "hint": "Upper bound on tool-use turns for each request.",
+    "locales": {
+      "zh": {"name": "最大代理轮次", "hint": "每次请求中代理可使用工具的最大轮次。"}
+    }
+  },
+  "timeout_seconds": {
+    "name": "Timeout Seconds",
+    "type": "integer",
+    "default": 300,
+    "min": 1,
+    "hint": "Maximum runtime for a single local agent request.",
+    "locales": {
+      "zh": {"name": "超时秒数", "hint": "单次本地代理请求的最长运行时间。"}
+    }
+  },
+  "max_output_chars": {
+    "name": "Maximum Output Characters",
+    "type": "integer",
+    "default": 12000,
+    "min": 1000,
+    "hint": "Maximum number of final-response characters returned to the chat.",
+    "locales": {
+      "zh": {"name": "最大输出字符数", "hint": "回传到聊天的最终结果最大字符数。"}
+    }
+  },
+  "codex": {
+    "type": "section",
+    "name": "Codex",
+    "hint": "Local Codex CLI settings",
+    "collapsed": true,
+    "locales": {
+      "zh": {"name": "Codex", "hint": "本地 Codex CLI 设置"}
+    },
+    "fields": {
+      "executable": {
+        "name": "Executable",
+        "type": "string",
+        "default": "codex",
+        "hint": "Codex executable name or absolute path.",
+        "locales": {"zh": {"name": "可执行文件", "hint": "Codex 可执行文件名或绝对路径。"}}
+      },
+      "model": {
+        "name": "Model",
+        "type": "string",
+        "default": "",
+        "hint": "Optional Codex model override.",
+        "locales": {"zh": {"name": "模型", "hint": "可选的 Codex 模型覆盖设置。"}}
+      },
+      "sandbox": {
+        "name": "Sandbox",
+        "type": "enum",
+        "options": ["read-only", "workspace-write"],
+        "default": "read-only",
+        "hint": "Filesystem permission for Codex. workspace-write can modify the configured workspace.",
+        "locales": {"zh": {"name": "沙箱", "hint": "Codex 的文件系统权限。workspace-write 可以修改配置的工作目录。"}}
+      }
+    }
+  },
+  "claude": {
+    "type": "section",
+    "name": "Claude Code",
+    "hint": "Local Claude Code CLI settings",
+    "collapsed": true,
+    "locales": {
+      "zh": {"name": "Claude Code", "hint": "本地 Claude Code CLI 设置"}
+    },
+    "fields": {
+      "executable": {
+        "name": "Executable",
+        "type": "string",
+        "default": "claude",
+        "hint": "Claude executable name or absolute path.",
+        "locales": {"zh": {"name": "可执行文件", "hint": "Claude 可执行文件名或绝对路径。"}}
+      },
+      "model": {
+        "name": "Model",
+        "type": "string",
+        "default": "",
+        "hint": "Optional Claude model override.",
+        "locales": {"zh": {"name": "模型", "hint": "可选的 Claude 模型覆盖设置。"}}
+      },
+      "permission_mode": {
+        "name": "Permission Mode",
+        "type": "enum",
+        "options": ["plan", "acceptEdits"],
+        "default": "plan",
+        "hint": "Permission mode for non-interactive runs. Keep plan for read-only analysis.",
+        "locales": {"zh": {"name": "权限模式", "hint": "非交互运行的权限模式；只读分析时请保持 plan。"}}
+      },
+      "allowed_tools": {
+        "name": "Allowed Tools",
+        "type": "list",
+        "default": ["Read", "Glob", "Grep"],
+        "hint": "Pre-approved Claude tools. Add write or shell tools only for trusted sessions and workspaces.",
+        "locales": {"zh": {"name": "允许的工具", "hint": "预先批准的 Claude 工具；仅对可信会话和工作目录添加写入或 Shell 工具。"}}
+      }
+    }
+  }
+}

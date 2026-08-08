@@ -1,0 +1,15 @@
+{
+  "display_name": "CC Bridge",
+  "plugin_id": "kira-ai-plugin-cc-bridge",
+  "version": "1.0.0",
+  "author": "xxynet",
+  "description": "Run locally installed Codex and Claude Code in non-interactive mode",
+  "repo": "https://github.com/xxynet/kira-ai-plugin-cc-bridge",
+  "tags": ["coding", "agent", "codex", "claude"],
+  "locales": {
+    "zh": {
+      "display_name": "CC 桥接",
+      "description": "以非交互模式调用本机已安装的 Codex 和 Claude Code"
+    }
+  }
+}
