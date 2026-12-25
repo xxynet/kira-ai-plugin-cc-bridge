@@ -1,7 +1,7 @@
 {
   "display_name": "CC Bridge",
   "plugin_id": "kira-ai-plugin-cc-bridge",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "xxynet",
   "description": "Run locally installed Codex and Claude Code in non-interactive mode",
   "repo": "https://github.com/xxynet/kira-ai-plugin-cc-bridge",

@@ -12,9 +12,9 @@
     "name": "Workspace Path",
     "type": "string",
     "default": "data/coding_workspace",
-    "hint": "The only directory exposed to the coding agent. Use data/... for a KiraAI data directory, or configure an explicit absolute project path.",
+    "hint": "Local Git repository used as a read-only seed. Each chat receives an independent clone of committed HEAD under plugin data; uncommitted files are not copied.",
     "locales": {
-      "zh": {"name": "工作目录", "hint": "代码代理唯一可访问的目录。使用 data/... 指向 KiraAI 数据目录，或明确配置项目的绝对路径。"}
+      "zh": {"name": "工作目录", "hint": "作为只读种子的本地 Git 仓库。每个聊天在插件数据目录中独立克隆已提交的 HEAD，不复制未提交文件。"}
     }
   },
   "max_turns": {

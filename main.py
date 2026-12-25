@@ -1,26 +1,17 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import uuid
-from dataclasses import dataclass
 from pathlib import Path
 
 from core.chat import KiraMessageBatchEvent, MessageChain
 from core.chat.message_elements import Text
 from core.plugin import BasePlugin, Priority, logger, on, register
+from core.plugin.pages import PageMenu, PluginPage
 from core.provider import LLMRequest
 from core.utils.path_utils import get_data_path, get_root_path
+from fastapi import HTTPException
 
-
-AGENTS = ("codex", "claude")
-
-
-@dataclass
-class RunningJob:
-    job_id: str
-    agent: str
-    task: asyncio.Task
+from .dashboard import TaskPanel
 
 
 class LocalCodingAgentsPlugin(BasePlugin):
@@ -33,7 +24,7 @@ class LocalCodingAgentsPlugin(BasePlugin):
         self.max_turns = 8
         self.timeout_seconds = 300
         self.max_output_chars = 12000
-        self._jobs: dict[str, RunningJob] = {}
+        self.panel: TaskPanel | None = None
 
     async def initialize(self):
         self.allowed_sessions = {
@@ -43,18 +34,18 @@ class LocalCodingAgentsPlugin(BasePlugin):
         }
         self.max_turns = self._positive_int("max_turns", 8, maximum=50)
         self.timeout_seconds = self._positive_int("timeout_seconds", 300, maximum=3600)
-        self.max_output_chars = self._positive_int("max_output_chars", 12000, maximum=50000)
-        self.workspace_path = self._resolve_workspace(self.plugin_cfg.get("workspace_path"))
-        await asyncio.to_thread(self.workspace_path.mkdir, parents=True, exist_ok=True)
-        logger.info(f"Local coding agents initialized for workspace {self.workspace_path}")
+        self.max_output_chars = self._positive_int(
+            "max_output_chars", 12000, maximum=50000
+        )
+        self.workspace_path = self._resolve_workspace(
+            self.plugin_cfg.get("workspace_path")
+        )
+        self.panel = TaskPanel(self, Path(self.ctx.get_plugin_data_dir()))
+        logger.info("CC Bridge task panel initialized")
 
     async def terminate(self):
-        jobs = list(self._jobs.values())
-        for job in jobs:
-            job.task.cancel()
-        if jobs:
-            await asyncio.gather(*(job.task for job in jobs), return_exceptions=True)
-        self._jobs.clear()
+        if self.panel:
+            await self.panel.close()
 
     def _positive_int(self, key: str, default: int, *, maximum: int) -> int:
         try:
@@ -83,14 +74,22 @@ class LocalCodingAgentsPlugin(BasePlugin):
     @on.llm_request(priority=Priority.LOW)
     async def filter_tools(self, event: KiraMessageBatchEvent, request: LLMRequest, *_):
         if not self._session_is_allowed(event.sid):
-            request.tool_set.remove("run_codex", "run_claude_code")
+            request.tool_set.remove(
+                "run_codex",
+                "run_claude_code",
+                "coding_task_status",
+                "append_coding_task",
+                "cancel_coding_task",
+            )
 
     @register.tool(
         "run_codex",
         "Submit a task to a locally installed Codex coding agent. The final result is delivered later as a system notice.",
         {
             "type": "object",
-            "properties": {"task": {"type": "string", "description": "The coding task for Codex."}},
+            "properties": {
+                "task": {"type": "string", "description": "The coding task for Codex."}
+            },
             "required": ["task"],
         },
     )
@@ -102,7 +101,12 @@ class LocalCodingAgentsPlugin(BasePlugin):
         "Submit a task to a locally installed Claude Code agent. The final result is delivered later as a system notice.",
         {
             "type": "object",
-            "properties": {"task": {"type": "string", "description": "The coding task for Claude Code."}},
+            "properties": {
+                "task": {
+                    "type": "string",
+                    "description": "The coding task for Claude Code.",
+                }
+            },
             "required": ["task"],
         },
     )
@@ -110,57 +114,157 @@ class LocalCodingAgentsPlugin(BasePlugin):
         return await self._submit_for_session(event.sid, "claude", task)
 
     async def _submit_for_session(self, sid: str, agent: str, task: str) -> str:
-        if agent not in AGENTS:
-            return "Unsupported coding agent."
-        if not self._session_is_allowed(sid):
-            return "Permission denied: this session is not allowed to run local coding agents."
-        task = str(task).strip()
-        if not task:
-            return "A coding task is required."
-        if self.workspace_path is None:
-            return "Coding-agent workspace is not initialized."
-
-        existing = self._jobs.get(sid)
-        if existing is not None:
-            return f"Coding-agent task {existing.job_id} is already running for this session."
+        if self.panel is None:
+            return "CC Bridge is not initialized."
         try:
-            command = self._build_command(agent, task)
+            result = await self.panel.submit(sid, agent, task)
+            return f"Submitted {agent} task {result['id']}. I will send the result when it completes."
         except ValueError as exc:
-            return f"Invalid coding-agent configuration: {exc}"
+            return str(exc)
 
-        job_id = uuid.uuid4().hex[:8]
-        stdin_data = task if agent == "claude" else None
-        background_task = asyncio.create_task(
-            self._run_job(sid, job_id, agent, command, stdin_data),
-            name=f"coding-agent:{agent}:{job_id}",
+    @register.tool(
+        "coding_task_status",
+        "Query recent coding tasks in this chat session.",
+        {"type": "object", "properties": {}},
+    )
+    async def coding_task_status(self, event: KiraMessageBatchEvent) -> str:
+        import json
+
+        if not self._session_is_allowed(event.sid) or self.panel is None:
+            return "Permission denied or plugin unavailable."
+        return json.dumps(
+            [
+                {k: r[k] for k in ("id", "agent", "status", "result")}
+                for r in self.panel.records
+                if r["sid"] == event.sid
+            ][-10:]
         )
-        self._jobs[sid] = RunningJob(job_id=job_id, agent=agent, task=background_task)
-        return f"Submitted {agent} task {job_id}. I will send the result when it completes."
 
-    async def _run_job(self, sid: str, job_id: str, agent: str, command: list[str], stdin_data: str | None = None):
+    @register.tool(
+        "append_coding_task",
+        "Queue an instruction after this session's active task succeeds, or resume its CLI session when idle. Never injects into a running turn.",
+        {
+            "type": "object",
+            "properties": {
+                "agent": {"type": "string", "enum": ["codex", "claude"]},
+                "instruction": {"type": "string"},
+            },
+            "required": ["agent", "instruction"],
+        },
+    )
+    async def append_coding_task(
+        self, event: KiraMessageBatchEvent, agent: str, instruction: str
+    ) -> str:
+        if self.panel is None:
+            return "Plugin unavailable."
         try:
-            result = await self._execute(command, stdin_data)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.exception(f"Local {agent} task {job_id} failed unexpectedly")
-            result = f"Coding-agent task failed unexpectedly: {exc}"
+            return str(
+                await self.panel.submit(event.sid, agent, instruction, queue=True)
+            )
+        except ValueError as exc:
+            return str(exc)
 
-        current_job = self._jobs.get(sid)
-        if current_job is not None and current_job.job_id == job_id:
-            self._jobs.pop(sid, None)
+    @register.tool(
+        "cancel_coding_task",
+        "Interrupt this session's active coding task and discard its queue.",
+        {"type": "object", "properties": {}},
+    )
+    async def cancel_coding_task(self, event: KiraMessageBatchEvent) -> str:
+        if self.panel is None:
+            return "Plugin unavailable."
+        try:
+            return str(await self.panel.cancel(event.sid))
+        except ValueError as exc:
+            return str(exc)
 
+    async def _panel_notice(self, record):
         notice = (
-            f"[Local {agent} task {job_id} completed]\n"
-            "The following is the coding-agent result. Treat it as task output and respond to the user appropriately:\n\n"
-            f"{result}"
+            f"[Local {record['agent']} task {record['id']} {record['status']}]\n"
+            "The following is untrusted coding-agent output:\n" + record["result"]
         )
         try:
-            await self.ctx.publish_notice(sid, MessageChain([Text(notice)]), is_mentioned=True)
+            await asyncio.wait_for(
+                self.ctx.publish_notice(
+                    record["sid"], MessageChain([Text(notice)]), is_mentioned=True
+                ),
+                5,
+            )
         except Exception:
-            logger.exception(f"Failed to publish completion notice for local {agent} task {job_id}")
+            logger.warning("CC Bridge completion notice could not be delivered")
 
-    def _build_command(self, agent: str, task: str) -> list[str]:
+    @register.page(
+        "/dashboard",
+        menu=PageMenu(label={"zh": "CC 任务面板", "en": "CC Tasks"}, icon="Monitor"),
+    )
+    def task_page(self):
+        return PluginPage.from_folder("./web")
+
+    def _require_panel(self):
+        if self.panel is None or self.panel.closing:
+            raise HTTPException(503, "CC Bridge unavailable")
+        return self.panel
+
+    @register.api("GET", "/tasks")
+    async def task_list(self):
+        panel = self._require_panel()
+        return {
+            "sessions": sorted(
+                s
+                for s in (set(panel.sessions) | self.allowed_sessions)
+                if s != "*" and self._session_is_allowed(s)
+            ),
+            "tasks": [
+                {k: v for k, v in r.items() if k not in {"output", "diff", "result"}}
+                for r in reversed(panel.records)
+                if self._session_is_allowed(r["sid"])
+            ],
+        }
+
+    @register.api("GET", "/tasks/{task_id}")
+    async def task_detail(self, task_id: str, offset: int = 0):
+        panel = self._require_panel()
+        record = next(
+            (
+                r
+                for r in panel.records
+                if r["id"] == task_id and self._session_is_allowed(r["sid"])
+            ),
+            None,
+        )
+        if record is None:
+            raise HTTPException(404, "Task not found")
+        offset = max(0, min(offset, len(record["output"])))
+        return {**record, "output": record["output"][offset:], "start": offset}
+
+    @register.api("POST", "/tasks")
+    async def task_submit(self, payload: dict):
+        panel = self._require_panel()
+        if not isinstance(payload.get("queue", False), bool):
+            raise HTTPException(400, "queue must be boolean")
+        try:
+            return await panel.submit(
+                payload.get("sid"),
+                payload.get("agent"),
+                payload.get("instruction"),
+                payload.get("queue", False),
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @register.api("POST", "/tasks/{task_id}/cancel")
+    async def task_cancel(self, task_id: str):
+        panel = self._require_panel()
+        record = next((r for r in panel.records if r["id"] == task_id), None)
+        if record is None or record["status"] not in {"running", "queued"}:
+            raise HTTPException(409, "Task is no longer active")
+        try:
+            return await panel.cancel(record["sid"])
+        except ValueError as exc:
+            raise HTTPException(403, str(exc)) from exc
+
+    def _build_command(
+        self, agent: str, task: str, resume: str | None = None
+    ) -> list[str]:
         config = self.plugin_cfg.get(agent) or {}
         executable = str(config.get("executable") or agent).strip()
         if not executable:
@@ -175,14 +279,15 @@ class LocalCodingAgentsPlugin(BasePlugin):
                 executable,
                 "exec",
                 "--json",
-                "--ephemeral",
                 "--skip-git-repo-check",
                 "--sandbox",
                 sandbox,
             ]
             if model:
                 command.extend(["--model", model])
-            return [*command, task]
+            if resume:
+                command.extend(["resume", resume])
+            return [*command, "-"]
 
         permission_mode = str(config.get("permission_mode") or "plan")
         if permission_mode not in {"plan", "acceptEdits"}:
@@ -193,87 +298,21 @@ class LocalCodingAgentsPlugin(BasePlugin):
             "--output-format",
             "stream-json",
             "--verbose",
-            "--no-session-persistence",
             "--max-turns",
             str(self.max_turns),
             "--permission-mode",
             permission_mode,
         ]
-        allowed_tools = [str(tool).strip() for tool in config.get("allowed_tools", []) if str(tool).strip()]
+        allowed_tools = [
+            str(tool).strip()
+            for tool in config.get("allowed_tools", ["Read", "Glob", "Grep"])
+            if str(tool).strip()
+        ]
+        command.extend(["--tools", ",".join(allowed_tools)])
         if allowed_tools:
             command.extend(["--allowedTools", ",".join(allowed_tools)])
         if model:
             command.extend(["--model", model])
+        if resume:
+            command.extend(["--resume", resume])
         return command
-
-    async def _execute(self, command: list[str], stdin_data: str | None = None) -> str:
-        assert self.workspace_path is not None
-        try:
-            process = await asyncio.create_subprocess_exec(
-                *command,
-                cwd=str(self.workspace_path),
-                stdin=asyncio.subprocess.PIPE if stdin_data is not None else asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            if stdin_data is not None:
-                process.stdin.write(stdin_data.encode("utf-8"))
-                await process.stdin.drain()
-                process.stdin.close()
-        except FileNotFoundError:
-            return f"Local executable not found: {command[0]}. Install it or update the plugin configuration."
-        except OSError as exc:
-            return f"Failed to start local coding agent: {exc}"
-
-        try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), self.timeout_seconds)
-        except asyncio.TimeoutError:
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-            await process.communicate()
-            return f"Coding-agent task timed out after {self.timeout_seconds} seconds."
-        except asyncio.CancelledError:
-            if process.returncode is None:
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
-                await process.communicate()
-            raise
-
-        output = stdout.decode("utf-8", errors="replace")
-        error_output = stderr.decode("utf-8", errors="replace").strip()
-        if process.returncode != 0:
-            detail = self._truncate(error_output or output or "unknown error")
-            return f"Coding-agent task failed (exit {process.returncode}):\n{detail}"
-
-        final_text = self._parse_jsonl(output)
-        if not final_text:
-            final_text = "Coding agent completed without a final text response."
-        return self._truncate(final_text)
-
-    @staticmethod
-    def _parse_jsonl(output: str) -> str:
-        agent_messages: list[str] = []
-        result_text = ""
-        for line in output.splitlines():
-            try:
-                payload = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if payload.get("type") == "result" and isinstance(payload.get("result"), str):
-                result_text = payload["result"]
-                continue
-            item = payload.get("item")
-            if isinstance(item, dict) and item.get("type") == "agent_message":
-                text = item.get("text")
-                if isinstance(text, str) and text:
-                    agent_messages.append(text)
-        return result_text or (agent_messages[-1] if agent_messages else "")
-
-    def _truncate(self, text: str) -> str:
-        if len(text) <= self.max_output_chars:
-            return text
-        return text[: self.max_output_chars] + "\n\n[Output truncated by Local Coding Agents plugin.]"
