@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 340 170" fill="none">
+  <defs>
+    <linearGradient id="ink" x2="1" y2="1">
+      <stop stop-color="#56b4ff"/><stop offset=".55" stop-color="#8376ff"/><stop offset="1" stop-color="#b78afd"/>
+    </linearGradient>
+    <linearGradient id="mist" x2="0" y2="1">
+      <stop stop-color="#9080ff" stop-opacity=".2"/><stop offset="1" stop-color="#9080ff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <circle cx="176" cy="84" r="53" fill="url(#mist)"/>
+  <g stroke="url(#ink)" stroke-linecap="round">
+    <path d="M40 70h31m-20-5h9m196 10h36m-24-5h12M115 30h8m-4-4v8m108 4h6m-3-3v6M72 93h7m-3.5-3.5v7"/>
+    <path stroke-width="2.4" d="M4 119h332M95 129V50h7v79m128 0V50h7v79M4 114Q60 109 95 56m7 0q64 95 128 0m7 0q42 53 99 58"/>
+    <path opacity=".65" d="M25 111v8m14-12v12m14-18v18m14-28v28m14-43v43m35-45v45m14-30v30m14-21v21m14-16v16m16-16v16m14-21v21m14-30v30m14-45v45m35-47v47m14-32v32m14-22v22m14-15v15m14-10v10"/>
+    <path opacity=".65" d="M68 131h66m-54 6h17m9 6h46m-44 7h12m65-19h82m-52 6h19m8 5h13m-63 5h17m-54-10h12m-15 19h38"/>
+  </g>
+</svg>

@@ -12,9 +12,9 @@
     "name": "Workspace Path",
     "type": "string",
     "default": "data/coding_workspace",
-    "hint": "The only directory exposed to the coding agent. Use data/... for a KiraAI data directory, or configure an explicit absolute project path.",
+    "hint": "Shared working directory, created if missing. Tasks run one at a time and edit files here directly. Git is optional.",
     "locales": {
-      "zh": {"name": "工作目录", "hint": "代码代理唯一可访问的目录。使用 data/... 指向 KiraAI 数据目录，或明确配置项目的绝对路径。"}
+      "zh": {"name": "工作目录", "hint": "所有会话共用的工作目录，不存在时自动创建。任务按顺序运行，直接修改此处的文件，无需 Git。"}
     }
   },
   "max_turns": {

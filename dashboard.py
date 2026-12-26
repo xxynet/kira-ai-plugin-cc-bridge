@@ -1,0 +1,582 @@
+"""Bounded task execution and operator state; independent of KiraAI imports."""
+
+from __future__ import annotations
+
+import asyncio
+import codecs
+import copy
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import sys
+import time
+import uuid
+from contextlib import closing
+from pathlib import Path
+
+LIMIT = 50000
+ACTIVE = {"queued", "running"}
+
+
+class TaskError(Exception):
+    """A task failure with a message suitable for a chat notice."""
+
+    def __init__(self, code, message, exit_code=None):
+        super().__init__(message)
+        self.code = code
+        self.exit_code = exit_code
+
+
+def _kill_group(process):
+    try:
+        if os.name == "nt":
+            if process.returncode is None:
+                process.kill()  # Closing the guard also closes its Windows job.
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+async def _launch(*command, **options):
+    launch = asyncio.create_task(
+        asyncio.create_subprocess_exec(
+            *command, start_new_session=os.name == "posix", **options
+        )
+    )
+    try:
+        return await asyncio.shield(launch)
+    except asyncio.CancelledError:
+        process = await launch
+        _kill_group(process)
+        await process.communicate()
+        raise
+
+
+def redact(text: str) -> str:
+    # JSON escapes may contain isolated surrogates.
+    text = text.encode("utf-8", "backslashreplace").decode("utf-8")
+    text = re.sub(
+        r"-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)",
+        "[REDACTED KEY]",
+        text,
+        flags=re.DOTALL,
+    )
+    text = re.sub(
+        r"(?i)(authorization\s*[:=]\s*(?:bearer\s+)?|(?:api[_-]?key|token|password|secret)\s*[\"']?\s*[:=]\s*[\"']?)[^\s\"',}]+",
+        r"\1[REDACTED]",
+        text,
+    )
+    return re.sub(
+        r"(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]+)",
+        "[REDACTED]",
+        text,
+    )
+
+
+class TaskStore:
+    """Run SQLite operations on worker threads, with one writer per panel."""
+
+    def __init__(self, path):
+        self.path = path
+        with closing(sqlite3.connect(path)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("""CREATE TABLE IF NOT EXISTS tasks (
+                seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL,
+                sid TEXT NOT NULL, agent TEXT NOT NULL, instruction TEXT NOT NULL,
+                created REAL NOT NULL, started REAL, ended REAL, status TEXT NOT NULL,
+                output TEXT NOT NULL, result TEXT NOT NULL, truncated INTEGER NOT NULL,
+                failure TEXT, exit_code INTEGER, cli_error INTEGER
+            )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS sessions (
+                sid TEXT PRIMARY KEY, config TEXT NOT NULL, agents TEXT NOT NULL
+            )""")
+            db.execute(
+                """UPDATE tasks SET status='interrupted', ended=?
+                          WHERE status IN ('queued', 'running')""",
+                (time.time(),),
+            )
+            self.tasks = {}
+            for row in db.execute("SELECT * FROM tasks ORDER BY seq"):
+                record = {
+                    k: row[k] for k in row.keys() if k != "seq" and row[k] is not None
+                }
+                record["offset"] = len(record["output"])
+                record["truncated"] = bool(record["truncated"])
+                if "cli_error" in record:
+                    record["cli_error"] = bool(record["cli_error"])
+                self.tasks[record["id"]] = record
+            self.sessions = {
+                row["sid"]: {
+                    "config": row["config"],
+                    "agents": json.loads(row["agents"]),
+                }
+                for row in db.execute("SELECT * FROM sessions")
+            }
+
+    def write(self, records, sessions):
+        tasks = {r["id"]: r for r in records}
+        removed = self.tasks.keys() - tasks.keys()
+        changed = [r for key, r in tasks.items() if self.tasks.get(key) != r]
+        updated = [
+            (sid, session["config"], json.dumps(session["agents"]))
+            for sid, session in sessions.items()
+            if self.sessions.get(sid) != session
+        ]
+        if not (removed or changed or updated):
+            return
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.executemany("DELETE FROM tasks WHERE id=?", [(key,) for key in removed])
+            db.executemany(
+                """INSERT INTO tasks
+                (id,sid,agent,instruction,created,started,ended,status,output,result,truncated,failure,exit_code,cli_error)
+                VALUES (:id,:sid,:agent,:instruction,:created,:started,:ended,:status,:output,:result,:truncated,:failure,:exit_code,:cli_error)
+                ON CONFLICT(id) DO UPDATE SET
+                    started=excluded.started, ended=excluded.ended, status=excluded.status,
+                    output=excluded.output, result=excluded.result, truncated=excluded.truncated,
+                    failure=excluded.failure, exit_code=excluded.exit_code, cli_error=excluded.cli_error""",
+                (
+                    dict.fromkeys(
+                        ("started", "ended", "failure", "exit_code", "cli_error")
+                    )
+                    | r
+                    for r in changed
+                ),
+            )
+            db.executemany(
+                """INSERT INTO sessions (sid,config,agents) VALUES (?,?,?)
+                ON CONFLICT(sid) DO UPDATE SET config=excluded.config, agents=excluded.agents""",
+                updated,
+            )
+        self.tasks = tasks
+        self.sessions = sessions
+
+
+class TaskPanel:
+    def __init__(self, plugin, data: Path):
+        self.plugin = plugin
+        self.data = data.resolve()
+        self.workspace = plugin.workspace_path
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        data = self.data
+        data.mkdir(parents=True, exist_ok=True, mode=0o700)
+        data.chmod(0o700)
+        self.store = TaskStore(data / "tasks.sqlite3")
+        self.records = [r.copy() for r in self.store.tasks.values()]
+        self.sessions = copy.deepcopy(self.store.sessions)
+        self.workers: dict[str, asyncio.Task] = {}
+        self.stopping: set[str] = set()
+        self.closing = False
+        self.lock = asyncio.Condition()
+        self.owner = None
+        self._save_lock = asyncio.Lock()
+
+    async def save(self):
+        async with self._save_lock:
+            # Records have scalar fields. Agent maps must also be copied.
+            records = [r.copy() for r in self.records]
+            sessions = copy.deepcopy(self.sessions)
+            write = asyncio.create_task(
+                asyncio.to_thread(self.store.write, records, sessions)
+            )
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                # A cancelled await does not stop a transaction in a thread.
+                await write
+                raise
+
+    def allowed(self, sid):
+        if (
+            not isinstance(sid, str)
+            or not sid
+            or len(sid) > 512
+            or not self.plugin._session_is_allowed(sid)
+        ):
+            raise ValueError("Session is not allowed")
+
+    async def submit(self, sid, agent, prompt, queue=False):
+        self.allowed(sid)
+        if (
+            not isinstance(agent, str)
+            or agent not in {"codex", "claude"}
+            or not isinstance(prompt, str)
+            or not prompt.strip()
+            or len(prompt) > 16000
+        ):
+            raise ValueError("Invalid agent or instruction (1–16000 characters)")
+        try:
+            prompt.encode("utf-8")
+            sid.encode("utf-8")
+        except UnicodeError as exc:
+            raise ValueError("Instruction and session must be valid Unicode") from exc
+        async with self.lock:
+            if self.closing:
+                raise ValueError("Plugin is shutting down")
+            if sid in self.stopping:
+                raise ValueError("Session is being cancelled")
+            pending = [
+                r for r in self.records if r["sid"] == sid and r["status"] in ACTIVE
+            ]
+            if pending and (not queue or pending[0]["agent"] != agent):
+                raise ValueError(
+                    "Session already has a task; append to the same agent explicitly"
+                )
+            if (
+                len(pending) >= 9
+                or sum(r["status"] in ACTIVE for r in self.records) >= 32
+            ):
+                raise ValueError("Task queue is full")
+            if len(self.sessions) >= 100 and sid not in self.sessions:
+                raise ValueError("Session limit reached")
+            config = hashlib.sha256(
+                json.dumps(self.plugin.plugin_cfg, sort_keys=True).encode()
+            ).hexdigest()
+            session = self.sessions.setdefault(sid, {"agents": {}, "config": config})
+            if session["config"] != config:
+                session.update(agents={}, config=config)
+            record = dict(
+                id=uuid.uuid4().hex,
+                sid=sid,
+                agent=agent,
+                instruction=redact(prompt),
+                status="queued",
+                created=time.time(),
+                output="",
+                offset=0,
+                result="",
+                truncated=False,
+            )
+            self.records.append(record)
+            while len(self.records) > 100:
+                old = next((r for r in self.records if r["status"] not in ACTIVE), None)
+                if old is None:
+                    raise ValueError("History is full")
+                self.records.remove(old)
+            # Pending prompts live only in memory and are never replayed after restart.
+            record_id = record["id"]
+            self._prompts[record_id] = prompt
+            try:
+                await self.save()
+            except BaseException:
+                self._prompts.pop(record_id, None)
+                self.records.remove(record)
+                raise
+            if sid not in self.workers:
+                self.workers[sid] = asyncio.create_task(self.run(sid))
+            return {
+                "id": record_id,
+                "status": "queued",
+                "semantics": "Runs after current task succeeds; never injected into a running CLI",
+            }
+
+    @property
+    def _prompts(self):
+        if not hasattr(self, "_pending_prompts"):
+            self._pending_prompts = {}
+        return self._pending_prompts
+
+    def _discard_pending(self, sid, reason):
+        changed = False
+        for record in self.records:
+            if record["sid"] == sid and record["status"] in ACTIVE:
+                record.update(status="cancelled", ended=time.time(), result=reason)
+                self._prompts.pop(record["id"], None)
+                changed = True
+        return changed
+
+    def _ready(self, sid):
+        pending = [r for r in self.records if r["status"] == "queued"]
+        return (
+            self.closing
+            or not any(r["sid"] == sid for r in pending)
+            or (self.owner is None and pending[0]["sid"] == sid)
+        )
+
+    async def run(self, sid):
+        try:
+            while not self.closing:
+                async with self.lock:
+                    await self.lock.wait_for(lambda: self._ready(sid))
+                    current = next(
+                        (r for r in self.records if r["status"] == "queued"), None
+                    )
+                    if (
+                        not current
+                        or current["sid"] != sid
+                        or self.closing
+                        or sid in self.stopping
+                    ):
+                        break
+                    self.owner = sid
+                    self.allowed(sid)
+                    current.update(status="running", started=time.time())
+                try:
+                    await self.save()
+                    current["status"] = await asyncio.wait_for(
+                        self.execute(current, self.workspace),
+                        self.plugin.timeout_seconds,
+                    )
+                    if current["status"] == "completed":
+                        self.sessions[sid]["agents"].setdefault(current["agent"], None)
+                except asyncio.TimeoutError:
+                    current.update(status="timed_out", result="Task timed out")
+                except asyncio.CancelledError:
+                    current.update(status="cancelled", result="Task cancelled")
+                except Exception as exc:
+                    self.plugin.log.exception("CC Bridge task %s failed", current["id"])
+                    current.update(
+                        status="failed",
+                        failure=exc.code
+                        if isinstance(exc, TaskError)
+                        else "executionFailed",
+                        exit_code=exc.exit_code if isinstance(exc, TaskError) else None,
+                        result=str(exc)
+                        if isinstance(exc, TaskError)
+                        else f"Task failed ({type(exc).__name__}). Check KiraAI logs.",
+                    )
+                finally:
+                    # Retire the old queue before exposing the terminal state to submit().
+                    if current["status"] != "completed":
+                        self._discard_pending(
+                            sid, "Queue stopped; submit explicitly to continue"
+                        )
+                    current["ended"] = time.time()
+                    self._prompts.pop(current["id"], None)
+                    await self.save()
+                async with self.lock:
+                    self.owner = None
+                    self.lock.notify_all()
+                await self.plugin._panel_notice(current)
+        finally:
+            # Retire synchronously so a concurrent submit always starts a new worker.
+            changed = self._discard_pending(
+                sid, "Queue stopped; submit explicitly to continue"
+            )
+            self.workers.pop(sid, None)
+            async with self.lock:
+                if self.owner == sid:
+                    self.owner = None
+                self.lock.notify_all()
+            if changed:
+                await self.save()
+
+    async def execute(self, record, root):
+        agent = record["agent"]
+        sessions = self.sessions[record["sid"]]["agents"]
+        resume = sessions.get(agent)
+        if agent in sessions and resume is None:
+            raise TaskError(
+                "missingSession",
+                "Previous CLI session ID is unavailable; refusing an implicit new session",
+            )
+        command = self.plugin._build_command(agent, "", resume)
+        if os.name == "nt":
+            # Resolve npm .cmd shims before changing to the shared directory.
+            executable = await asyncio.to_thread(shutil.which, command[0])
+            if not executable:
+                raise FileNotFoundError(command[0])
+            command[0] = os.path.abspath(executable)
+        command = [
+            sys.executable,
+            "-I",
+            str(Path(__file__).with_name("process_guard.py")),
+            str(os.getpid()),
+            *command,
+        ]
+        process = await _launch(
+            *command,
+            cwd=root,
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        async def read_stderr():
+            decoder = codecs.getincrementaldecoder("utf-8")("backslashreplace")
+            while True:
+                chunk = await process.stderr.read(16384)
+                text = decoder.decode(chunk, final=not chunk)
+                if text:
+                    await asyncio.to_thread(
+                        self.plugin.log.warning,
+                        "CC Bridge %s stderr: %s",
+                        record["id"],
+                        text,
+                    )
+                if not chunk:
+                    return
+
+        async def read(stream):
+            buffer = b""
+            dropping = False
+            while True:
+                chunk = await stream.read(4096)
+                if not chunk:
+                    break
+                buffer += chunk
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    if not dropping and len(line) <= 65536:
+                        self.consume(record, line, sessions, agent)
+                    else:
+                        record["truncated"] = True
+                    dropping = False
+                if len(buffer) > 65536:
+                    buffer = b""
+                    dropping = True
+                    record["truncated"] = True
+            if buffer and not dropping:
+                self.consume(record, buffer, sessions, agent)
+
+        async def write():
+            process.stdin.write(self._prompts[record["id"]].encode())
+            try:
+                await process.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                process.stdin.close()
+
+        readers = [
+            asyncio.create_task(read(process.stdout)),
+            asyncio.create_task(read_stderr()),
+            asyncio.create_task(write()),
+        ]
+        try:
+            await process.wait()
+            await asyncio.gather(*readers)
+            if process.returncode or record.get("cli_error"):
+                record["failure"] = "cliFailed"
+                record["exit_code"] = process.returncode
+                reason = (
+                    f"exit {process.returncode}"
+                    if process.returncode
+                    else "error event"
+                )
+                record["result"] = f"{agent} failed ({reason}). Check KiraAI logs."
+                self.plugin.log.error(
+                    "CC Bridge task %s: %s", record["id"], record["result"]
+                )
+                return "failed"
+            if not record["result"]:
+                record["result"] = (
+                    record["output"][-self.plugin.max_output_chars :]
+                    or "CLI ended without text output"
+                )
+            return "completed"
+        finally:
+            # Kill the group even when the leader exited, to close inherited pipes.
+            _kill_group(process)
+            await process.wait()
+            for reader in readers:
+                reader.cancel()
+            await asyncio.gather(*readers, return_exceptions=True)
+
+    def consume(self, record, line, sessions, agent):
+        text = line.decode("utf-8", "replace")
+
+        try:
+            payload = json.loads(text)
+            if not isinstance(payload, dict):
+                return
+        except ValueError:
+            return
+        kind = payload.get("type")
+        session_id = (
+            payload.get("thread_id")
+            if kind == "thread.started"
+            else payload.get("session_id")
+        )
+        if isinstance(session_id, str):
+            try:
+                sessions[agent] = str(uuid.UUID(session_id))
+            except ValueError:
+                pass
+        if kind in {"error", "turn.failed"} or payload.get("is_error"):
+            record["cli_error"] = True
+            self.plugin.log.error("CC Bridge task %s: %s", record["id"], text)
+        # Only expose assistant text, never raw tool arguments or reasoning.
+        item = payload.get("item", {})
+        text = ""
+        if (
+            isinstance(item, dict)
+            and item.get("type") == "agent_message"
+            and kind == "item.completed"
+        ):
+            text = item.get("text", "")
+            record["result"] = redact(str(text))[: self.plugin.max_output_chars]
+        if kind == "assistant":
+            message = payload.get("message", {})
+            if isinstance(message, dict):
+                text = "\n".join(
+                    str(c.get("text", ""))
+                    for c in message.get("content", [])
+                    if isinstance(c, dict) and c.get("type") == "text"
+                )
+        if kind == "result" and isinstance(payload.get("result"), str):
+            text = payload["result"]
+            record["result"] = redact(text)[: self.plugin.max_output_chars]
+        if not text:
+            return
+        text = redact(str(text)) + "\n"
+        if kind == "result" and record["output"].endswith(text):
+            return
+        available = LIMIT - len(record["output"])
+        record["output"] += text[:available]
+        record["offset"] = len(record["output"])
+        record["truncated"] |= len(text) > available
+
+    async def cancel(self, sid, task_id=None):
+        self.allowed(sid)
+        async with self.lock:
+            if task_id is not None and not any(
+                r["sid"] == sid and r["id"] == task_id and r["status"] in ACTIVE
+                for r in self.records
+            ):
+                raise LookupError("Task is no longer active")
+            if sid in self.stopping or self.closing:
+                raise ValueError("Session is already stopping")
+            # A terminal task may still be publishing its notice.
+            if not any(
+                r["sid"] == sid and r["status"] == "running" for r in self.records
+            ):
+                if self._discard_pending(sid, "Queue cancelled"):
+                    self.lock.notify_all()
+                    await self.save()
+                return {"status": "cancelled"}
+            self.stopping.add(sid)
+            worker = self.workers.get(sid)
+            if worker:
+                worker.cancel()
+        try:
+            if worker:
+                await asyncio.gather(worker, return_exceptions=True)
+            self._discard_pending(sid, "Queue cancelled")
+            self.workers.pop(sid, None)
+            await self.save()
+        finally:
+            self.stopping.discard(sid)
+        return {"status": "cancelled"}
+
+    async def close(self):
+        async with self.lock:
+            self.closing = True
+            workers = list(self.workers.values())
+            for sid, worker in self.workers.items():
+                if sid not in self.stopping:
+                    worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        for record in self.records:
+            if record["status"] in ACTIVE:
+                record.update(
+                    status="cancelled", ended=time.time(), result="Plugin shut down"
+                )
+        self._prompts.clear()
+        self.workers.clear()
+        await self.save()
