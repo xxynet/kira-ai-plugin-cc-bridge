@@ -24,14 +24,29 @@ TaskPanel, redact, snapshot, changes = (
 )
 
 
+def assert_windows_exit(pid):
+    import ctypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel.OpenProcess(0x00100000, False, pid)
+    if not handle:
+        assert ctypes.get_last_error() == 87
+        return
+    try:
+        assert kernel.WaitForSingleObject(ctypes.c_void_p(handle), 3000) == 0
+    finally:
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+
+
 class Plugin:
     log = logging.getLogger(__name__)
     plugin_cfg = {}
     timeout_seconds = 2
     max_output_chars = 1000
 
-    def __init__(self, seed):
-        self.workspace_path = seed
+    def __init__(self, workspace):
+        self.workspace_path = workspace
         self.notices = []
         self.commands = []
         self.script = """import json,sys,uuid
@@ -52,27 +67,7 @@ print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':
 
 @pytest.fixture
 def setup(tmp_path):
-    seed = tmp_path / "seed"
-    seed.mkdir()
-    subprocess.run(["git", "init", "-q", str(seed)], check=True)
-    (seed / "example.txt").write_text("original\n")
-    subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(seed),
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.org",
-            "commit",
-            "-qm",
-            "seed",
-        ],
-        check=True,
-    )
-    plugin = Plugin(seed)
+    plugin = Plugin(tmp_path / "new directory" / "workspace")
     return plugin, TaskPanel(plugin, tmp_path / "data")
 
 
@@ -95,10 +90,9 @@ async def test_queue_resume_isolation_and_restart(setup):
     assert len(plugin.notices) == 3
     assert all(r["status"] == "completed" for r in panel.records)
     assert any(resume is not None for _, resume in plugin.commands)
-    assert panel.workspace("chat:1") != panel.workspace("chat:2")
-    (panel.workspace("chat:1") / "example.txt").write_text("isolated")
-    assert (plugin.workspace_path / "example.txt").read_text() == "original\n"
-    assert (panel.workspace("chat:2") / "example.txt").read_text() == "original\n"
+    assert [r["result"] for r in plugin.notices] == ["one", "two", "other"]
+    assert plugin.commands[-1] == ("codex", None)
+    assert not (panel.data / "workspaces").exists()
     reloaded = TaskPanel(plugin, panel.data)
     await reloaded.submit("chat:1", "codex", "after restart")
     await finished(reloaded)
@@ -128,6 +122,7 @@ async def test_cancel_before_worker_starts(setup):
     await panel.cancel("chat:1")
     assert all(r["status"] == "cancelled" for r in panel.records)
     assert not panel._prompts
+    await finished(panel)
     assert not panel.workers
 
 
@@ -147,17 +142,18 @@ async def test_timeout_stops_queue_and_captures_diff(setup):
 @pytest.mark.asyncio
 async def test_running_cancel_kills_process_group(setup):
     plugin, panel = setup
-    if os.name != "posix":
-        pytest.skip("POSIX process groups")
     plugin.script = "import subprocess,sys,time; from pathlib import Path; p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); Path('child.pid').write_text(str(p.pid)); time.sleep(30)"
     await panel.submit("chat:1", "codex", "one")
     for _ in range(100):
-        if (panel.workspace("chat:1") / "child.pid").exists():
+        if (plugin.workspace_path / "child.pid").exists():
             break
         await asyncio.sleep(0.01)
-    child = int((panel.workspace("chat:1") / "child.pid").read_text())
+    child = int((plugin.workspace_path / "child.pid").read_text())
     await panel.cancel("chat:1")
     assert panel.records[0]["status"] == "cancelled"
+    if os.name == "nt":
+        assert_windows_exit(child)
+        return
     proc = Path(f"/proc/{child}/stat")
     for _ in range(100):
         if not proc.exists() or proc.read_text().split()[2] == "Z":
@@ -193,7 +189,8 @@ def test_redaction_limits_and_symlinks(setup, tmp_path):
     assert len(r["output"]) == 50000 and r["truncated"]
     (tmp_path / ".env").write_text("secret")
     (tmp_path / "file.txt").write_text("safe\n")
-    (tmp_path / "link").symlink_to(tmp_path / ".env")
+    if os.name != "nt":
+        (tmp_path / "link").symlink_to(tmp_path / ".env")
     assert ".env" not in snapshot(tmp_path) and "link" not in snapshot(tmp_path)
     assert "+safe" in changes({}, {"file.txt": "safe\n"})
     assert "private" not in redact(
@@ -216,12 +213,10 @@ async def test_failure_and_close_stop_queue(setup):
 
 @pytest.mark.asyncio
 async def test_guard_kills_group_when_parent_dies(tmp_path):
-    if os.name != "posix":
-        pytest.skip("POSIX watchdog")
     guard = Path(__file__).parents[1] / "process_guard.py"
     pidfile = tmp_path / "agent.pid"
     child_code = f"import os,time; from pathlib import Path; Path({str(pidfile)!r}).write_text(str(os.getpid())); time.sleep(30)"
-    launcher = "import subprocess,sys,os,time; subprocess.Popen([sys.executable,sys.argv[1],str(os.getpid()),sys.executable,'-c',sys.argv[2]],start_new_session=True); time.sleep(30)"
+    launcher = "import subprocess,sys,os,time; subprocess.Popen([sys.executable,sys.argv[1],str(os.getpid()),sys.executable,'-c',sys.argv[2]],start_new_session=os.name=='posix'); time.sleep(30)"
     parent = await asyncio.create_subprocess_exec(
         sys.executable, "-c", launcher, str(guard), child_code
     )
@@ -233,6 +228,9 @@ async def test_guard_kills_group_when_parent_dies(tmp_path):
         child = int(pidfile.read_text())
         parent.kill()
         await parent.wait()
+        if os.name == "nt":
+            assert_windows_exit(child)
+            return
         proc = Path(f"/proc/{child}/stat")
         for _ in range(200):
             if not proc.exists() or proc.read_text().split()[2] == "Z":
@@ -246,18 +244,14 @@ async def test_guard_kills_group_when_parent_dies(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_queue_limit_and_symlink_workspace(setup, tmp_path):
+async def test_queue_limit(setup):
     _, panel = setup
     for _ in range(9):
         await panel.submit("chat:1", "codex", "next", queue=True)
     with pytest.raises(ValueError):
         await panel.submit("chat:1", "codex", "overflow", queue=True)
     await panel.cancel("chat:1")
-    root = panel.workspace("chat:1")
-    root.parent.mkdir(exist_ok=True)
-    root.symlink_to(tmp_path, target_is_directory=True)
-    with pytest.raises(ValueError):
-        panel.workspace("chat:1")
+    await finished(panel)
 
 
 @pytest.mark.asyncio
@@ -321,46 +315,47 @@ async def test_close_before_worker_starts_and_non_string_agent(setup):
 
 
 @pytest.mark.asyncio
-async def test_cancel_during_clone_does_not_publish_partial_checkout(
-    setup, monkeypatch
-):
-    _, panel = setup
-    started = asyncio.Event()
-
-    async def slow_clone(action, *args):
-        assert action == "clone"
-        checkout = Path(args[-1])
-        checkout.mkdir()
-        (checkout / "partial").touch()
-        started.set()
-        await asyncio.Event().wait()
-
-    root = panel.workspace("chat:1")
-    with monkeypatch.context() as patch:
-        patch.setattr(panel, "_git", slow_clone)
-        await panel.submit("chat:1", "codex", "clone")
-        await asyncio.wait_for(started.wait(), 2)
-        await panel.cancel("chat:1")
-    assert not root.exists() and not list(root.parent.iterdir())
-    assert (await panel.prepare("chat:1") / "example.txt").read_text() == "original\n"
+async def test_shared_directory_fifo_and_diff(setup):
+    plugin, panel = setup
+    file = plugin.workspace_path / "existing.txt"
+    file.write_text("uncommitted", encoding="utf8")
+    plugin.script = """from pathlib import Path
+import sys, json, uuid
+path = Path('existing.txt')
+text = path.read_text() + ' ' + sys.stdin.read()
+path.write_text(text)
+print(json.dumps(dict(type='result',result=text,session_id=str(uuid.uuid4()))))
+"""
+    await panel.submit("chat:1", "codex", "A")
+    await panel.submit("chat:2", "claude", "B")
+    await panel.submit("chat:1", "codex", "C", queue=True)
+    await finished(panel)
+    assert file.read_text() == "uncommitted A B C"
+    assert "-uncommitted A" in panel.records[1]["diff"]
+    assert "+uncommitted A B" in panel.records[1]["diff"]
+    assert not (plugin.workspace_path / ".git").exists()
 
 
 @pytest.mark.asyncio
-async def test_existing_invalid_workspace_is_preserved_and_rejected(setup, caplog):
-    plugin, panel = setup
-    root = panel.workspace("chat:1")
-    root.mkdir(parents=True)
-    partial = root / "partial"
-    partial.write_text("keep")
-    await panel.submit("chat:1", "codex", "check")
-    await finished(panel)
-    assert not plugin.commands and partial.read_text() == "keep"
-    assert "Incomplete Git workspace" in plugin.notices[-1]["result"]
-    plugin.workspace_path = root / "missing-seed"
-    await panel.submit("chat:1", "codex", "retry")
-    await finished(panel)
-    assert "Git exit" in plugin.notices[-1]["result"]
-    assert "missing-seed" in caplog.text
+async def test_cancel_waiting_chat_leaves_owner_running(setup, monkeypatch):
+    _, panel = setup
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def execute(record, root):
+        started.set()
+        await release.wait()
+        return "completed"
+
+    monkeypatch.setattr(panel, "execute", execute)
+    await panel.submit("chat:1", "codex", "first")
+    await asyncio.wait_for(started.wait(), 2)
+    await panel.submit("chat:2", "claude", "waiting")
+    await asyncio.sleep(0.01)
+    assert [r["status"] for r in panel.records] == ["running", "queued"]
+    await panel.cancel("chat:2")
+    release.set()
+    await asyncio.wait_for(finished(panel), 3)
+    assert [r["status"] for r in panel.records] == ["completed", "cancelled"]
 
 
 @pytest.mark.asyncio
@@ -473,7 +468,9 @@ async def test_cancelled_write_finishes_before_next_snapshot(setup, monkeypatch)
         await first
     await second
     assert snapshots[0]["chat:1"]["agents"] == {}
-    assert json.loads(panel.state.read_text())["sessions"] == panel.sessions
+    assert (
+        json.loads(panel.state.read_text(encoding="utf8"))["sessions"] == panel.sessions
+    )
 
 
 @pytest.mark.asyncio
@@ -490,7 +487,7 @@ sys.exit(19)
     assert "exit 19" in plugin.notices[0]["result"]
     assert plugin.notices[0]["failure"] == "cliFailed"
     assert plugin.notices[0]["exit_code"] == 19
-    assert "diagnostic detail" not in panel.state.read_text()
+    assert "diagnostic detail" not in panel.state.read_text(encoding="utf8")
 
 
 @pytest.mark.asyncio
@@ -510,18 +507,19 @@ async def test_surrogates_cannot_break_other_sessions(setup):
     plugin, panel = setup
     plugin.script = r"""import json, sys
 sys.stdin.read()
-open(b'bad-\xff.txt','w').write('changed\n')
+if sys.platform != 'win32': open(b'bad-\xff.txt','w').write('changed\n')
 print(json.dumps({'type':'result','result':'ok\ud800🌧'}))
 """
     await panel.submit("chat:1", "claude", "first")
     await finished(panel)
     first = panel.records[0]
     assert first["result"] == "ok\\ud800🌧"
-    assert "bad-\\udcff.txt" in first["diff"]
+    if os.name != "nt":
+        assert "bad-\\udcff.txt" in first["diff"]
     await panel.submit("chat:2", "codex", "next")
     await finished(panel)
     assert all(r["status"] == "completed" for r in panel.records)
-    assert json.loads(panel.state.read_text())["tasks"] == panel.records
+    assert json.loads(panel.state.read_text(encoding="utf8"))["tasks"] == panel.records
 
 
 @pytest.mark.asyncio
@@ -551,7 +549,7 @@ async def test_cancel_queue_during_notice_preserves_completed_task(setup, monkey
 @pytest.mark.asyncio
 async def test_stderr_logged_in_order_off_loop(setup, monkeypatch):
     plugin, panel = setup
-    expected = "日志🌧\n" * 10000
+    expected = ("日志🌧" + os.linesep) * 10000
     plugin.script = "import sys; sys.stdin.read(); sys.stderr.write('日志🌧\\n'*10000)"
     loop_thread = threading.get_ident()
     chunks = []
@@ -564,5 +562,24 @@ async def test_stderr_logged_in_order_off_loop(setup, monkeypatch):
     await panel.submit("chat:1", "codex", "diagnostics")
     await finished(panel)
     assert "".join(chunks) == expected
-    assert "日志" not in panel.state.read_text()
+    assert "日志" not in panel.state.read_text(encoding="utf8")
     assert panel.records[0]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_previous_clone_session_is_not_resumed(setup):
+    import hashlib
+
+    plugin, panel = setup
+    old_config = hashlib.sha256(
+        json.dumps(plugin.plugin_cfg, sort_keys=True).encode()
+    ).hexdigest()
+    panel.sessions["chat:1"] = {
+        "agents": {"codex": str(uuid.uuid4())},
+        "config": old_config,
+    }
+    await panel.save()
+    reloaded = TaskPanel(plugin, panel.data)
+    await reloaded.submit("chat:1", "codex", "direct")
+    await finished(reloaded)
+    assert plugin.commands == [("codex", None)]

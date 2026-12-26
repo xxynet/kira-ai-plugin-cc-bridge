@@ -10,10 +10,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import stat
 import sys
-import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -34,14 +34,20 @@ class TaskError(Exception):
 
 def _kill_group(process):
     try:
-        os.killpg(process.pid, signal.SIGKILL)
+        if os.name == "nt":
+            if process.returncode is None:
+                process.kill()  # Closing the guard also closes its Windows job.
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
 
 
 async def _launch(*command, **options):
     launch = asyncio.create_task(
-        asyncio.create_subprocess_exec(*command, start_new_session=True, **options)
+        asyncio.create_subprocess_exec(
+            *command, start_new_session=os.name == "posix", **options
+        )
     )
     try:
         return await asyncio.shield(launch)
@@ -73,6 +79,16 @@ def redact(text: str) -> str:
     )
 
 
+def _is_link(path):
+    try:
+        info = path.lstat()
+    except OSError:
+        return True
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 def snapshot(root: Path) -> dict[str, str]:
     """Never follow symlinks; omit credentials, binaries and oversized files."""
     result = {}
@@ -85,12 +101,12 @@ def snapshot(root: Path) -> dict[str, str]:
         dirs[:] = sorted(
             d
             for d in dirs
-            if d not in {".git", "node_modules", ".venv", "__pycache__"}
-            and not (Path(directory) / d).is_symlink()
+            if d.lower() not in {".git", "node_modules", ".venv", "__pycache__"}
+            and not _is_link(Path(directory) / d)
         )
         for name in sorted(files):
             path = Path(directory) / name
-            if path.is_symlink() or re.search(
+            if _is_link(path) or re.search(
                 r"(?i)(^\.env|secret|credential|token|\.pem$|\.key$)", name
             ):
                 continue
@@ -102,14 +118,19 @@ def snapshot(root: Path) -> dict[str, str]:
                 if not stat.S_ISREG(info.st_mode) or info.st_size > budget:
                     continue
                 # A file can be replaced between lstat and open.
-                flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+                flags = os.O_RDONLY | (
+                    os.O_BINARY if os.name == "nt" else os.O_NONBLOCK | os.O_NOFOLLOW
+                )
                 with os.fdopen(os.open(path, flags), "rb") as stream:
-                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    opened = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(
+                        info, opened
+                    ):
                         continue
                     data = stream.read(budget + 1)
                 if len(data) > budget or b"\0" in data:
                     continue
-                result[str(path.relative_to(root))] = data.decode("utf-8")
+                result[path.relative_to(root).as_posix()] = data.decode("utf-8")
                 total += len(data)
             except (OSError, UnicodeError):
                 continue
@@ -145,6 +166,8 @@ class TaskPanel:
     def __init__(self, plugin, data: Path):
         self.plugin = plugin
         self.data = data.resolve()
+        self.workspace = plugin.workspace_path
+        self.workspace.mkdir(parents=True, exist_ok=True)
         data = self.data
         data.mkdir(parents=True, exist_ok=True, mode=0o700)
         data.chmod(0o700)
@@ -153,7 +176,8 @@ class TaskPanel:
         self.workers: dict[str, asyncio.Task] = {}
         self.stopping: set[str] = set()
         self.closing = False
-        self.lock = asyncio.Lock()
+        self.lock = asyncio.Condition()
+        self.owner = None
         self._save_lock = asyncio.Lock()
         self.state = data / "tasks.json"
         if self.state.exists():
@@ -223,15 +247,6 @@ class TaskPanel:
         ):
             raise ValueError("Session is not allowed")
 
-    def workspace(self, sid):
-        key = hashlib.sha256(
-            (sid + "\0" + str(self.plugin.workspace_path)).encode()
-        ).hexdigest()
-        root = self.data / "workspaces" / key
-        if root.is_symlink() or root.resolve() != root.absolute():
-            raise ValueError("Invalid workspace")
-        return root
-
     async def submit(self, sid, agent, prompt, queue=False):
         self.allowed(sid)
         if (
@@ -266,8 +281,11 @@ class TaskPanel:
                 raise ValueError("Task queue is full")
             if len(self.sessions) >= 100 and sid not in self.sessions:
                 raise ValueError("Session limit reached")
+            # Never resume a CLI conversation from a clone or a different directory.
             config = hashlib.sha256(
-                json.dumps(self.plugin.plugin_cfg, sort_keys=True).encode()
+                json.dumps(
+                    [str(self.workspace), self.plugin.plugin_cfg], sort_keys=True
+                ).encode()
             ).hexdigest()
             session = self.sessions.setdefault(sid, {"agents": {}, "config": config})
             if session["config"] != config:
@@ -315,76 +333,6 @@ class TaskPanel:
             self._pending_prompts = {}
         return self._pending_prompts
 
-    async def _git(self, action, *args):
-        try:
-            process = await _launch(
-                "git",
-                *args,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
-            )
-        except FileNotFoundError as exc:
-            raise TaskError("gitMissing", "Git executable not found") from exc
-        try:
-            _, stderr = await asyncio.wait_for(process.communicate(), 60)
-        except BaseException:
-            _kill_group(process)
-            await process.communicate()
-            raise
-        if process.returncode:
-            self.plugin.log.error(
-                "Git %s failed: %s", action, stderr.decode("utf-8", "replace")
-            )
-            raise TaskError(
-                "cloneFailed" if action == "clone" else "invalidWorkspace",
-                f"Workspace {action} failed (Git exit {process.returncode})",
-                process.returncode,
-            )
-
-    async def _validate_workspace(self, root):
-        metadata = root / ".git"
-        if metadata.is_symlink() or not (metadata / "index").is_file():
-            raise TaskError(
-                "invalidWorkspace",
-                "Incomplete Git workspace. Check the isolated clone.",
-            )
-        await self._git(
-            "validation",
-            "--git-dir",
-            str(metadata),
-            "rev-parse",
-            "--verify",
-            "HEAD^{commit}",
-        )
-
-    async def prepare(self, sid):
-        if os.name != "posix":
-            raise TaskError(
-                "posixRequired",
-                "CC Bridge task execution requires POSIX process groups",
-            )
-        root = self.workspace(sid)
-        if root.exists():
-            await self._validate_workspace(root)
-            return root
-        root.parent.mkdir(parents=True, exist_ok=True)
-        temporary = tempfile.TemporaryDirectory(dir=root.parent, prefix=".clone-")
-        try:
-            checkout = Path(temporary.name) / "checkout"
-            await self._git(
-                "clone",
-                "clone",
-                "--no-local",
-                "--",
-                str(self.plugin.workspace_path),
-                str(checkout),
-            )
-            await self._validate_workspace(checkout)
-            checkout.rename(root)
-        finally:
-            await asyncio.to_thread(temporary.cleanup)
-        return root
-
     def _discard_pending(self, sid, reason):
         changed = False
         for record in self.records:
@@ -394,32 +342,39 @@ class TaskPanel:
                 changed = True
         return changed
 
+    def _ready(self, sid):
+        pending = [r for r in self.records if r["status"] == "queued"]
+        return (
+            self.closing
+            or not any(r["sid"] == sid for r in pending)
+            or (self.owner is None and pending[0]["sid"] == sid)
+        )
+
     async def run(self, sid):
-        current = None
         try:
             while not self.closing:
                 async with self.lock:
+                    await self.lock.wait_for(lambda: self._ready(sid))
                     current = next(
-                        (
-                            r
-                            for r in self.records
-                            if r["sid"] == sid and r["status"] == "queued"
-                        ),
-                        None,
+                        (r for r in self.records if r["status"] == "queued"), None
                     )
-                    if current is None or self.closing or sid in self.stopping:
+                    if (
+                        not current
+                        or current["sid"] != sid
+                        or self.closing
+                        or sid in self.stopping
+                    ):
                         break
+                    self.owner = sid
                     self.allowed(sid)
                     current.update(status="running", started=time.time())
                 await self.save()
-                root = None
                 before = None
 
                 async def execute_task(record=current):
-                    nonlocal root, before
-                    root = await self.prepare(sid)
-                    before = await asyncio.to_thread(snapshot, root)
-                    return await self.execute(record, root)
+                    nonlocal before
+                    before = await asyncio.to_thread(snapshot, self.workspace)
+                    return await self.execute(record, self.workspace)
 
                 try:
                     current["status"] = await asyncio.wait_for(
@@ -451,10 +406,12 @@ class TaskPanel:
                         )
                     current["ended"] = time.time()
                     self._prompts.pop(current["id"], None)
-                    if root is not None and before is not None:
+                    if before is not None:
                         try:
                             current["diff"] = await asyncio.wait_for(
-                                asyncio.to_thread(_workspace_diff, before, root),
+                                asyncio.to_thread(
+                                    _workspace_diff, before, self.workspace
+                                ),
                                 DIFF_TIMEOUT,
                             )
                         except Exception:
@@ -463,12 +420,20 @@ class TaskPanel:
                             )
                             current["diff_unavailable"] = True
                     await self.save()
+                async with self.lock:
+                    self.owner = None
+                    self.lock.notify_all()
                 await self.plugin._panel_notice(current)
         finally:
+            # Retire synchronously so a concurrent submit always starts a new worker.
             changed = self._discard_pending(
                 sid, "Queue stopped; submit explicitly to continue"
             )
             self.workers.pop(sid, None)
+            async with self.lock:
+                if self.owner == sid:
+                    self.owner = None
+                self.lock.notify_all()
             if changed:
                 await self.save()
 
@@ -482,8 +447,15 @@ class TaskPanel:
                 "Previous CLI session ID is unavailable; refusing an implicit new session",
             )
         command = self.plugin._build_command(agent, "", resume)
+        if os.name == "nt":
+            # Resolve npm .cmd shims before changing to the shared directory.
+            executable = await asyncio.to_thread(shutil.which, command[0])
+            if not executable:
+                raise FileNotFoundError(command[0])
+            command[0] = os.path.abspath(executable)
         command = [
             sys.executable,
+            "-I",
             str(Path(__file__).with_name("process_guard.py")),
             str(os.getpid()),
             *command,
@@ -491,6 +463,7 @@ class TaskPanel:
         process = await _launch(
             *command,
             cwd=root,
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -646,6 +619,7 @@ class TaskPanel:
                 r["sid"] == sid and r["status"] == "running" for r in self.records
             ):
                 if self._discard_pending(sid, "Queue cancelled"):
+                    self.lock.notify_all()
                     await self.save()
                 return {"status": "cancelled"}
             self.stopping.add(sid)
