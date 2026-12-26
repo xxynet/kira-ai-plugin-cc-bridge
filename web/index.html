@@ -1,6 +1,105 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CC Bridge</title><link rel="stylesheet" href="./style.css"></head>
-<body><header><h1>CC Bridge</h1><select id="language" aria-label="Language"><option value="zh">中文</option><option value="en">English</option></select></header>
-<main><aside><h2 data-i18n="sessions"></h2><label for="session" data-i18n="session"></label><input id="session" maxlength="512" list="sessions"><datalist id="sessions"></datalist><div id="session-list"></div><label for="agent" data-i18n="agent"></label><select id="agent"><option value="codex">Codex</option><option value="claude">Claude Code</option></select><h2 data-i18n="history"></h2><div id="history"></div></aside>
-<section><p id="status" role="status"></p><h2 data-i18n="instruction"></h2><pre id="instruction"></pre><h2 data-i18n="output"></h2><pre id="output" aria-live="polite"></pre><h2 data-i18n="diff"></h2><p data-i18n="diffHelp"></p><pre id="diff"></pre></section></main>
-<footer><p data-i18n="semantics"></p><form id="compose"><label for="prompt" data-i18n="instruction"></label><textarea id="prompt" maxlength="16000" required></textarea><button id="submit" type="submit" data-i18n="submit"></button><button id="cancel" type="button" data-i18n="cancel"></button></form><p id="error" role="alert"></p></footer><script type="module" src="./js/app.js"></script></body></html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>CC Bridge</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <header class="topbar">
+    <span class="logo"><svg><use href="./icons.svg#bridge"/></svg></span>
+    <h1>CC Bridge</h1>
+    <span class="subtitle" data-i18n="dashboard"></span>
+    <span id="connection" role="status"></span>
+    <label class="picker">
+      <svg><use href="./icons.svg#globe"/></svg>
+      <select id="language"><option value="zh">中文</option><option value="en">English</option></select>
+      <svg><use href="./icons.svg#down"/></svg>
+    </label>
+  </header>
+
+  <main>
+    <aside>
+      <label for="session" class="caption" data-i18n="sessions"></label>
+      <div class="session-field">
+        <svg><use href="./icons.svg#chat"/></svg>
+        <input id="session" form="compose" required type="search" maxlength="512" autocomplete="off" spellcheck="false">
+        <label class="session-picker">
+          <svg><use href="./icons.svg#down"/></svg>
+          <select id="sessions"></select>
+        </label>
+      </div>
+      <h2 class="caption"><svg><use href="./icons.svg#history"/></svg><span data-i18n="history"></span><span id="count"></span></h2>
+      <nav id="history"></nav>
+      <p id="no-history" data-i18n="noHistory" hidden></p>
+    </aside>
+
+    <div class="workspace">
+      <div class="reader" id="reader">
+        <div id="welcome">
+          <div class="illustration"></div>
+          <h2 id="welcome-title" data-i18n="welcome"></h2>
+          <p data-i18n="empty"></p>
+        </div>
+        <article id="detail" hidden>
+          <div class="metadata">
+            <span id="status" class="badge" role="status"></span>
+            <span id="task-agent"></span>
+            <span id="task-id"></span>
+            <time id="task-time"></time>
+            <button id="cancel" class="button stop" type="button" disabled hidden>
+              <svg><use href="./icons.svg#stop"/></svg><span data-i18n="stop"></span>
+            </button>
+          </div>
+          <h2 id="instruction" tabindex="0"></h2>
+          <p id="failure" role="alert" hidden></p>
+          <section>
+            <h3><svg><use href="./icons.svg#terminal"/></svg><span data-i18n="output"></span><small id="truncated" data-i18n="truncated" hidden></small></h3>
+            <pre id="output" tabindex="0" aria-live="polite"></pre>
+          </section>
+          <section>
+            <h3><svg><use href="./icons.svg#diff"/></svg><span data-i18n="diff"></span>
+              <span id="added"></span><span id="removed"></span>
+            </h3>
+            <div id="diff" tabindex="0"></div>
+            <p id="diff-help" data-i18n="diffHelp"></p>
+          </section>
+        </article>
+      </div>
+
+      <footer>
+        <p id="error" role="alert"></p>
+        <form id="compose">
+          <textarea id="prompt" maxlength="16000" required></textarea>
+          <div class="tools">
+            <label class="picker">
+              <svg><use href="./icons.svg#cpu"/></svg>
+              <select id="agent"><option value="codex">Codex</option><option value="claude">Claude Code</option></select>
+              <svg><use href="./icons.svg#down"/></svg>
+            </label>
+            <kbd>Ctrl / ⌘ + Enter</kbd>
+            <button class="button primary" id="submit" type="submit">
+              <span id="submit-label"></span><svg><use href="./icons.svg#send"/></svg>
+            </button>
+          </div>
+        </form>
+        <p class="hint"><svg><use href="./icons.svg#info"/></svg><span data-i18n="semantics"></span></p>
+      </footer>
+    </div>
+  </main>
+
+  <dialog id="interrupt" aria-labelledby="interrupt-title" aria-describedby="interrupt-description">
+    <form method="dialog">
+      <div class="warning"><svg><use href="./icons.svg#stop"/></svg></div>
+      <h2 id="interrupt-title" data-i18n="confirm"></h2>
+      <p id="interrupt-description" data-i18n="consequence"></p>
+      <div class="actions">
+        <button class="button" value="keep" data-i18n="keep" autofocus></button>
+        <button class="button danger" value="interrupt" data-i18n="cancel"></button>
+      </div>
+    </form>
+  </dialog>
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

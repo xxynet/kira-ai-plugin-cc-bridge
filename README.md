@@ -50,6 +50,10 @@ Additional LLM-native tools: `coding_task_status()` queries only the caller's ch
 
 ## API and state
 
+The panel shows failure categories and available exit codes. KiraAI logs include Git and CLI diagnostics, CLI error events and exception details. They can contain credentials and private paths. Restrict log access and review logs before sharing. A diff preview times out after 10 seconds without changing the task result.
+
+The plugin checks the Git index and committed HEAD before using a clone. An invalid existing directory is left untouched. Stop the plugin and inspect the directory for local edits before archiving it and retrying.
+
 Under `/api/plugin/kira-ai-plugin-cc-bridge` (host authentication required):
 
 | Method / path | Behavior |

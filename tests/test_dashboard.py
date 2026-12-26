@@ -1,9 +1,11 @@
 import asyncio
 import importlib.util
 import json
+import logging
 import os
 import subprocess
 import sys
+import threading
 import uuid
 from pathlib import Path
 
@@ -23,6 +25,7 @@ TaskPanel, redact, snapshot, changes = (
 
 
 class Plugin:
+    log = logging.getLogger(__name__)
     plugin_cfg = {}
     timeout_seconds = 2
     max_output_chars = 1000
@@ -169,7 +172,7 @@ async def test_restart_marks_pending_and_never_replays(setup):
     await panel.submit("chat:1", "codex", "secret instruction")
     await panel.cancel("chat:1")
     panel.records[0]["status"] = "running"
-    panel.save()
+    await panel.save()
     reloaded = TaskPanel(plugin, panel.data)
     assert reloaded.records[0]["status"] == "interrupted"
     assert not reloaded.workers and not reloaded._prompts
@@ -320,3 +323,188 @@ async def test_close_before_worker_starts_and_non_string_agent(setup):
     await panel.close()
     assert panel.records[0]["status"] == "cancelled"
     assert not panel.workers and not panel._prompts
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_clone_does_not_publish_partial_checkout(
+    setup, monkeypatch
+):
+    _, panel = setup
+    started = asyncio.Event()
+
+    async def slow_clone(action, *args):
+        assert action == "clone"
+        checkout = Path(args[-1])
+        checkout.mkdir()
+        (checkout / "partial").touch()
+        started.set()
+        await asyncio.Event().wait()
+
+    root = panel.workspace("chat:1")
+    with monkeypatch.context() as patch:
+        patch.setattr(panel, "_git", slow_clone)
+        await panel.submit("chat:1", "codex", "clone")
+        await asyncio.wait_for(started.wait(), 2)
+        await panel.cancel("chat:1")
+    assert not root.exists() and not list(root.parent.iterdir())
+    assert (await panel.prepare("chat:1") / "example.txt").read_text() == "original\n"
+
+
+@pytest.mark.asyncio
+async def test_existing_invalid_workspace_is_preserved_and_rejected(setup, caplog):
+    plugin, panel = setup
+    root = panel.workspace("chat:1")
+    root.mkdir(parents=True)
+    partial = root / "partial"
+    partial.write_text("keep")
+    await panel.submit("chat:1", "codex", "check")
+    await finished(panel)
+    assert not plugin.commands and partial.read_text() == "keep"
+    assert "Incomplete Git workspace" in plugin.notices[-1]["result"]
+    plugin.workspace_path = root / "missing-seed"
+    await panel.submit("chat:1", "codex", "retry")
+    await finished(panel)
+    assert "Git exit" in plugin.notices[-1]["result"]
+    assert "missing-seed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_new_submission_during_failed_notice_survives(setup, monkeypatch):
+    plugin, panel = setup
+    notifying = asyncio.Event()
+    release = asyncio.Event()
+
+    async def notice(record):
+        if record["status"] == "failed":
+            notifying.set()
+            await release.wait()
+
+    monkeypatch.setattr(plugin, "_panel_notice", notice)
+    success = plugin.script
+    plugin.script = "import sys; sys.exit(7)"
+    await panel.submit("chat:1", "codex", "fail")
+    await panel.submit("chat:1", "codex", "discard", queue=True)
+    await asyncio.wait_for(notifying.wait(), 3)
+    try:
+        assert panel.records[1]["status"] == "cancelled"
+        plugin.script = success
+        await panel.submit("chat:1", "claude", "fresh")
+    finally:
+        release.set()
+    await finished(panel)
+    assert [r["status"] for r in panel.records] == ["failed", "cancelled", "completed"]
+    assert panel.records[-1]["result"] == "fresh"
+    assert not panel._prompts
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX FIFO")
+def test_snapshot_skips_fifo(tmp_path):
+    os.mkfifo(tmp_path / "pipe")
+    (tmp_path / "regular").write_text("ok")
+    # Bound the test even if a future regression blocks in open().
+    check = """from dashboard import snapshot
+from pathlib import Path
+import sys
+assert snapshot(Path(sys.argv[1])) == {"regular": "ok"}
+"""
+    subprocess.run(
+        [sys.executable, "-c", check, str(tmp_path)],
+        cwd=Path(__file__).parents[1],
+        check=True,
+        timeout=5,
+    )
+
+
+@pytest.mark.asyncio
+async def test_diff_timeout_preserves_result_and_delivers_notice(setup, monkeypatch):
+    plugin, panel = setup
+    release = threading.Event()
+    monkeypatch.setattr(module, "DIFF_TIMEOUT", 0.05)
+    monkeypatch.setattr(module, "_workspace_diff", lambda *_: release.wait(2))
+    try:
+        await panel.submit("chat:1", "codex", "work")
+        await finished(panel)
+        assert plugin.notices[0]["status"] == "completed"
+        assert plugin.notices[0]["diff_unavailable"]
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_missing_uuid_survives_old_state_and_history_eviction(setup):
+    plugin, panel = setup
+    plugin.script = "import sys; sys.stdin.read()"
+    await panel.submit("chat:1", "codex", "first")
+    await finished(panel)
+    assert panel.sessions["chat:1"]["agents"] == {"codex": None}
+    panel.sessions["chat:1"]["agents"].clear()
+    await panel.save()
+    migrated = TaskPanel(plugin, panel.data)
+    migrated.records.clear()
+    await migrated.save()
+    reloaded = TaskPanel(plugin, panel.data)
+    await reloaded.submit("chat:1", "codex", "second")
+    await finished(reloaded)
+    assert len(plugin.commands) == 1
+    assert "session ID is unavailable" in plugin.notices[-1]["result"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_write_finishes_before_next_snapshot(setup, monkeypatch):
+    _, panel = setup
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    write = panel._write_state
+    snapshots = []
+
+    def slow_write(records, sessions):
+        assert threading.current_thread() is not threading.main_thread()
+        snapshots.append(sessions)
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(3)
+        return write(records, sessions)
+
+    monkeypatch.setattr(panel, "_write_state", slow_write)
+    panel.sessions["chat:1"] = {"agents": {}, "config": "cfg"}
+    first = asyncio.create_task(panel.save())
+    await asyncio.wait_for(started.wait(), 2)
+    first.cancel()
+    panel.sessions["chat:1"]["agents"]["codex"] = None
+    second = asyncio.create_task(panel.save())
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    await second
+    assert snapshots[0]["chat:1"]["agents"] == {}
+    assert json.loads(panel.state.read_text())["sessions"] == panel.sessions
+
+
+@pytest.mark.asyncio
+async def test_cli_errors_logged_without_copying_stderr_to_chat(setup, caplog):
+    plugin, panel = setup
+    plugin.script = """import json,sys
+print("diagnostic detail", file=sys.stderr)
+print(json.dumps({"type":"error","message":"model unavailable"}))
+sys.exit(19)
+"""
+    await panel.submit("chat:1", "codex", "check logs")
+    await finished(panel)
+    assert "diagnostic detail" in caplog.text and "model unavailable" in caplog.text
+    assert "exit 19" in plugin.notices[0]["result"]
+    assert plugin.notices[0]["failure"] == "cliFailed"
+    assert plugin.notices[0]["exit_code"] == 19
+    assert "diagnostic detail" not in panel.state.read_text()
+
+
+@pytest.mark.asyncio
+async def test_stale_cancellation_cannot_stop_new_worker(setup):
+    _, panel = setup
+    first = await panel.submit("chat:1", "codex", "first")
+    await finished(panel)
+    await panel.submit("chat:1", "codex", "second")
+    with pytest.raises(LookupError):
+        await panel.cancel("chat:1", first["id"])
+    await finished(panel)
+    assert panel.records[-1]["status"] == "completed"

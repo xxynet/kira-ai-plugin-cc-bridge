@@ -3,19 +3,52 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import difflib
 import hashlib
 import json
 import os
 import re
 import signal
+import stat
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
 
 LIMIT = 50000
 ACTIVE = {"queued", "running"}
+DIFF_TIMEOUT = 10
+
+
+class TaskError(Exception):
+    """A task failure with a message suitable for a chat notice."""
+
+    def __init__(self, code, message, exit_code=None):
+        super().__init__(message)
+        self.code = code
+        self.exit_code = exit_code
+
+
+def _kill_group(process):
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+async def _launch(*command, **options):
+    launch = asyncio.create_task(
+        asyncio.create_subprocess_exec(*command, start_new_session=True, **options)
+    )
+    try:
+        return await asyncio.shield(launch)
+    except asyncio.CancelledError:
+        process = await launch
+        _kill_group(process)
+        await process.communicate()
+        raise
 
 
 def redact(text: str) -> str:
@@ -59,14 +92,22 @@ def snapshot(root: Path) -> dict[str, str]:
             ):
                 continue
             try:
-                size = path.stat().st_size
-                if size > 128000 or total + size > 2000000 or len(result) >= 200:
+                if len(result) >= 200:
+                    return result
+                info = path.lstat()
+                budget = min(128000, 2000000 - total)
+                if not stat.S_ISREG(info.st_mode) or info.st_size > budget:
                     continue
-                data = path.read_bytes()
-                if b"\0" in data:
+                # A file can be replaced between lstat and open.
+                flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+                with os.fdopen(os.open(path, flags), "rb") as stream:
+                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                        continue
+                    data = stream.read(budget + 1)
+                if len(data) > budget or b"\0" in data:
                     continue
                 result[str(path.relative_to(root))] = data.decode("utf-8")
-                total += size
+                total += len(data)
             except (OSError, UnicodeError):
                 continue
     return result
@@ -93,6 +134,10 @@ def changes(before: dict, after: dict) -> str:
     return redact("".join(parts))[:LIMIT]
 
 
+def _workspace_diff(before, root):
+    return changes(before, snapshot(root))
+
+
 class TaskPanel:
     def __init__(self, plugin, data: Path):
         self.plugin = plugin
@@ -103,37 +148,68 @@ class TaskPanel:
         self.records: list[dict] = []
         self.sessions: dict[str, dict] = {}
         self.workers: dict[str, asyncio.Task] = {}
+        self.stopping: set[str] = set()
         self.closing = False
         self.lock = asyncio.Lock()
+        self._save_lock = asyncio.Lock()
         self.state = data / "tasks.json"
         if self.state.exists():
             if self.state.stat().st_size > 32000000:
                 raise ValueError("CC Bridge state exceeds size limit")
-            stored = json.loads(self.state.read_text())
+            stored = json.loads(self.state.read_text(encoding="utf-8"))
             self.records = stored.get("tasks", [])[-100:]
             self.sessions = stored.get("sessions", {})
             for record in self.records:
                 if record["status"] in ACTIVE:
                     record["status"] = "interrupted"
                     record["ended"] = time.time()
-        self.save()
+                # Older task files recorded a missing UUID only in completed history.
+                session = self.sessions.get(record["sid"])
+                if (
+                    session
+                    and record["status"] == "completed"
+                    and record.get("generation")
+                    == session.get("generation", session["config"])
+                ):
+                    session["agents"].setdefault(record["agent"], None)
+        self._write_state(self.records, self.sessions)
 
-    def save(self):
+    def _write_state(self, records, sessions):
+        evicted = set()
         while True:
             encoded = json.dumps(
-                {"tasks": self.records, "sessions": self.sessions}, ensure_ascii=False
+                {"tasks": records, "sessions": sessions}, ensure_ascii=False
             ).encode("utf-8")
             if len(encoded) <= 32000000:
                 break
-            old = next((r for r in self.records if r["status"] not in ACTIVE), None)
+            old = next((r for r in records if r["status"] not in ACTIVE), None)
             if old is None:
                 raise ValueError("CC Bridge active state exceeds size limit")
-            self.records.remove(old)
+            evicted.add(old["id"])
+            records.remove(old)
         temporary = self.data / "tasks.tmp"
         with temporary.open("wb") as stream:
             temporary.chmod(0o600)
             stream.write(encoded)
         temporary.replace(self.state)
+        return evicted
+
+    async def save(self):
+        async with self._save_lock:
+            # Records have scalar fields. Agent maps must also be copied.
+            records = [r.copy() for r in self.records]
+            sessions = copy.deepcopy(self.sessions)
+            write = asyncio.create_task(
+                asyncio.to_thread(self._write_state, records, sessions)
+            )
+            try:
+                evicted = await asyncio.shield(write)
+            except asyncio.CancelledError:
+                # A cancelled await does not stop a filesystem write in a thread.
+                await write
+                raise
+            if evicted:
+                self.records[:] = [r for r in self.records if r["id"] not in evicted]
 
     def allowed(self, sid):
         if (
@@ -171,6 +247,8 @@ class TaskPanel:
         async with self.lock:
             if self.closing:
                 raise ValueError("Plugin is shutting down")
+            if sid in self.stopping:
+                raise ValueError("Session is being cancelled")
             pending = [
                 r for r in self.records if r["sid"] == sid and r["status"] in ACTIVE
             ]
@@ -214,7 +292,12 @@ class TaskPanel:
             # Pending prompts live only in memory and are never replayed after restart.
             record_id = record["id"]
             self._prompts[record_id] = prompt
-            self.save()
+            try:
+                await self.save()
+            except BaseException:
+                self._prompts.pop(record_id, None)
+                self.records.remove(record)
+                raise
             if sid not in self.workers:
                 self.workers[sid] = asyncio.create_task(self.run(sid))
             return {
@@ -229,51 +312,103 @@ class TaskPanel:
             self._pending_prompts = {}
         return self._pending_prompts
 
-    async def prepare(self, sid):
-        root = self.workspace(sid)
-        if not root.exists():
-            root.parent.mkdir(parents=True, exist_ok=True)
-            source = self.plugin.workspace_path
-            # Independent Git objects and worktree; never mutate the configured source.
-            process = await asyncio.create_subprocess_exec(
+    async def _git(self, action, *args):
+        try:
+            process = await _launch(
                 "git",
+                *args,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except FileNotFoundError as exc:
+            raise TaskError("gitMissing", "Git executable not found") from exc
+        try:
+            _, stderr = await asyncio.wait_for(process.communicate(), 60)
+        except BaseException:
+            _kill_group(process)
+            await process.communicate()
+            raise
+        if process.returncode:
+            self.plugin.log.error(
+                "Git %s failed: %s", action, stderr.decode("utf-8", "replace")
+            )
+            raise TaskError(
+                "cloneFailed" if action == "clone" else "invalidWorkspace",
+                f"Workspace {action} failed (Git exit {process.returncode})",
+                process.returncode,
+            )
+
+    async def _validate_workspace(self, root):
+        metadata = root / ".git"
+        if metadata.is_symlink() or not (metadata / "index").is_file():
+            raise TaskError(
+                "invalidWorkspace",
+                "Incomplete Git workspace. Check the isolated clone.",
+            )
+        await self._git(
+            "validation",
+            "--git-dir",
+            str(metadata),
+            "rev-parse",
+            "--verify",
+            "HEAD^{commit}",
+        )
+
+    async def prepare(self, sid):
+        if os.name != "posix":
+            raise TaskError(
+                "posixRequired",
+                "CC Bridge task execution requires POSIX process groups",
+            )
+        root = self.workspace(sid)
+        if root.exists():
+            await self._validate_workspace(root)
+            return root
+        root.parent.mkdir(parents=True, exist_ok=True)
+        temporary = tempfile.TemporaryDirectory(dir=root.parent, prefix=".clone-")
+        try:
+            checkout = Path(temporary.name) / "checkout"
+            await self._git(
+                "clone",
                 "clone",
                 "--no-local",
                 "--",
-                str(source),
-                str(root),
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
+                str(self.plugin.workspace_path),
+                str(checkout),
             )
-            try:
-                code = await asyncio.wait_for(process.wait(), 60)
-            except BaseException:
-                process.kill()
-                await process.wait()
-                raise
-            if code:
-                raise ValueError(
-                    "Workspace seed must be a readable local Git repository"
-                )
+            await self._validate_workspace(checkout)
+            checkout.rename(root)
+        finally:
+            await asyncio.to_thread(temporary.cleanup)
         return root
+
+    def _discard_pending(self, sid, reason):
+        changed = False
+        for record in self.records:
+            if record["sid"] == sid and record["status"] in ACTIVE:
+                record.update(status="cancelled", ended=time.time(), result=reason)
+                self._prompts.pop(record["id"], None)
+                changed = True
+        return changed
 
     async def run(self, sid):
         current = None
         try:
             while not self.closing:
-                current = next(
-                    (
-                        r
-                        for r in self.records
-                        if r["sid"] == sid and r["status"] == "queued"
-                    ),
-                    None,
-                )
-                if current is None:
-                    break
-                self.allowed(sid)
-                current.update(status="running", started=time.time())
-                self.save()
+                async with self.lock:
+                    current = next(
+                        (
+                            r
+                            for r in self.records
+                            if r["sid"] == sid and r["status"] == "queued"
+                        ),
+                        None,
+                    )
+                    if current is None or self.closing or sid in self.stopping:
+                        break
+                    self.allowed(sid)
+                    current.update(status="running", started=time.time())
+                await self.save()
                 root = None
                 before = None
 
@@ -281,87 +416,82 @@ class TaskPanel:
                     nonlocal root, before
                     root = await self.prepare(sid)
                     before = await asyncio.to_thread(snapshot, root)
-                    await self.execute(record, root)
+                    return await self.execute(record, root)
 
                 try:
-                    await asyncio.wait_for(execute_task(), self.plugin.timeout_seconds)
+                    current["status"] = await asyncio.wait_for(
+                        execute_task(), self.plugin.timeout_seconds
+                    )
+                    if current["status"] == "completed":
+                        self.sessions[sid]["agents"].setdefault(current["agent"], None)
                 except asyncio.TimeoutError:
                     current.update(status="timed_out", result="Task timed out")
                 except asyncio.CancelledError:
                     current.update(status="cancelled", result="Task cancelled")
-                except Exception:
+                except Exception as exc:
+                    self.plugin.log.exception("CC Bridge task %s failed", current["id"])
                     current.update(
                         status="failed",
-                        result="Task failed; check CLI installation and workspace configuration",
+                        failure=exc.code
+                        if isinstance(exc, TaskError)
+                        else "executionFailed",
+                        exit_code=exc.exit_code if isinstance(exc, TaskError) else None,
+                        result=str(exc)
+                        if isinstance(exc, TaskError)
+                        else f"Task failed ({type(exc).__name__}). Check KiraAI logs.",
                     )
                 finally:
-                    if root is not None and before is not None:
-                        after = await asyncio.to_thread(snapshot, root)
-                        current["diff"] = await asyncio.to_thread(
-                            changes, before, after
+                    # Retire the old queue before exposing the terminal state to submit().
+                    if current["status"] != "completed":
+                        self._discard_pending(
+                            sid, "Queue stopped; submit explicitly to continue"
                         )
                     current["ended"] = time.time()
                     self._prompts.pop(current["id"], None)
-                    self.save()
+                    if root is not None and before is not None:
+                        try:
+                            current["diff"] = await asyncio.wait_for(
+                                asyncio.to_thread(_workspace_diff, before, root),
+                                DIFF_TIMEOUT,
+                            )
+                        except Exception:
+                            self.plugin.log.exception(
+                                "Diff unavailable for task %s", current["id"]
+                            )
+                            current["diff_unavailable"] = True
+                    await self.save()
                 await self.plugin._panel_notice(current)
-                if current["status"] != "completed":
-                    break
         finally:
-            for r in self.records:
-                if r["sid"] == sid and r["status"] in ACTIVE:
-                    r.update(
-                        status="cancelled",
-                        ended=time.time(),
-                        result="Queue stopped; submit explicitly to continue",
-                    )
-                    self._prompts.pop(r["id"], None)
+            changed = self._discard_pending(
+                sid, "Queue stopped; submit explicitly to continue"
+            )
             self.workers.pop(sid, None)
-            self.save()
+            if changed:
+                await self.save()
 
     async def execute(self, record, root):
         agent = record["agent"]
         sessions = self.sessions[record["sid"]]["agents"]
         resume = sessions.get(agent)
-        if resume is None and any(
-            r is not record
-            and r["sid"] == record["sid"]
-            and r["agent"] == agent
-            and r["status"] == "completed"
-            and r.get("generation") == record.get("generation")
-            for r in self.records
-        ):
-            raise ValueError(
-                "Previous CLI session ID is unavailable; refusing an implicit new session"
+        if agent in sessions and resume is None:
+            raise TaskError(
+                "missingSession",
+                "Previous CLI session ID is unavailable; refusing an implicit new session",
             )
         command = self.plugin._build_command(agent, "", resume)
-        if os.name != "posix":
-            raise ValueError("CC Bridge task execution requires POSIX process groups")
         command = [
             sys.executable,
             str(Path(__file__).with_name("process_guard.py")),
             str(os.getpid()),
             *command,
         ]
-        launch = asyncio.create_task(
-            asyncio.create_subprocess_exec(
-                *command,
-                cwd=root,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-            )
+        process = await _launch(
+            *command,
+            cwd=root,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
-        try:
-            process = await asyncio.shield(launch)
-        except asyncio.CancelledError:
-            process = await launch
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            await process.wait()
-            raise
 
         async def read(stream, parse):
             buffer = b""
@@ -402,25 +532,28 @@ class TaskPanel:
         try:
             await process.wait()
             await asyncio.gather(*readers)
-            record["status"] = (
-                "completed"
-                if process.returncode == 0 and not record.get("cli_error")
-                else "failed"
-            )
+            if process.returncode or record.get("cli_error"):
+                record["failure"] = "cliFailed"
+                record["exit_code"] = process.returncode
+                reason = (
+                    f"exit {process.returncode}"
+                    if process.returncode
+                    else "error event"
+                )
+                record["result"] = f"{agent} failed ({reason}). Check KiraAI logs."
+                self.plugin.log.error(
+                    "CC Bridge task %s: %s", record["id"], record["result"]
+                )
+                return "failed"
             if not record["result"]:
                 record["result"] = (
                     record["output"][-self.plugin.max_output_chars :]
                     or "CLI ended without text output"
                 )
+            return "completed"
         finally:
             # Kill the group even when the leader exited, to close inherited pipes.
-            try:
-                if os.name == "posix":
-                    os.killpg(process.pid, signal.SIGKILL)
-                elif process.returncode is None:
-                    process.kill()
-            except ProcessLookupError:
-                pass
+            _kill_group(process)
             await process.wait()
             for reader in readers:
                 reader.cancel()
@@ -448,6 +581,7 @@ class TaskPanel:
                     pass
             if kind in {"error", "turn.failed"} or payload.get("is_error"):
                 record["cli_error"] = True
+                self.plugin.log.error("CC Bridge task %s: %s", record["id"], text)
             # Only expose assistant text, never raw tool arguments or reasoning.
             item = payload.get("item", {})
             text = ""
@@ -470,8 +604,11 @@ class TaskPanel:
                 text = payload["result"]
                 record["result"] = redact(text)[: self.plugin.max_output_chars]
         else:
-            # stderr can contain credentials and partial secrets: show no raw diagnostics.
-            text = "[CLI diagnostic omitted]" if text else ""
+            if text:
+                self.plugin.log.warning(
+                    "CC Bridge %s stderr: %s", record.get("id", agent), text
+                )
+            return
         if not text:
             return
         text = redact(str(text)) + "\n"
@@ -482,27 +619,37 @@ class TaskPanel:
         record["offset"] = len(record["output"])
         record["truncated"] |= len(text) > available
 
-    async def cancel(self, sid):
+    async def cancel(self, sid, task_id=None):
         self.allowed(sid)
-        worker = self.workers.get(sid)
-        if worker:
-            worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
-        for record in self.records:
-            if record["sid"] == sid and record["status"] in ACTIVE:
-                record.update(
-                    status="cancelled", ended=time.time(), result="Queue cancelled"
-                )
-                self._prompts.pop(record["id"], None)
-        self.workers.pop(sid, None)
-        self.save()
+        async with self.lock:
+            if task_id is not None and not any(
+                r["sid"] == sid and r["id"] == task_id and r["status"] in ACTIVE
+                for r in self.records
+            ):
+                raise LookupError("Task is no longer active")
+            if sid in self.stopping or self.closing:
+                raise ValueError("Session is already stopping")
+            self.stopping.add(sid)
+            worker = self.workers.get(sid)
+            if worker:
+                worker.cancel()
+        try:
+            if worker:
+                await asyncio.gather(worker, return_exceptions=True)
+            self._discard_pending(sid, "Queue cancelled")
+            self.workers.pop(sid, None)
+            await self.save()
+        finally:
+            self.stopping.discard(sid)
         return {"status": "cancelled"}
 
     async def close(self):
-        self.closing = True
-        workers = list(self.workers.values())
-        for worker in workers:
-            worker.cancel()
+        async with self.lock:
+            self.closing = True
+            workers = list(self.workers.values())
+            for sid, worker in self.workers.items():
+                if sid not in self.stopping:
+                    worker.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
         for record in self.records:
             if record["status"] in ACTIVE:
@@ -511,4 +658,4 @@ class TaskPanel:
                 )
         self._prompts.clear()
         self.workers.clear()
-        self.save()
+        await self.save()

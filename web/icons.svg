@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg">
+  <symbol id="bridge" viewBox="0 0 24 24"><path d="M2 17h20M6 20V4m12 16V4M2 13l4-7q6 14 12 0l4 7M10 14v3m4-3v3"/></symbol>
+  <symbol id="globe" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M3 12h18M12 3q-8 9 0 18 8-9 0-18"/></symbol>
+  <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="chat" viewBox="0 0 24 24"><path d="M8 19l-5 2 1.2-5A9 9 0 1 1 8 19M8 10h8m-8 4h5"/></symbol>
+  <symbol id="history" viewBox="0 0 24 24"><path d="M3 4v5h5M4 8a9 9 0 1 1-.5 7M12 7v5l3 2"/></symbol>
+  <symbol id="stop" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M9 9v6h6V9Z"/></symbol>
+  <symbol id="terminal" viewBox="0 0 24 24"><path d="M3 6q0-2 2-2h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2ZM7 9l3 3-3 3m6 0h4"/></symbol>
+  <symbol id="diff" viewBox="0 0 24 24"><path d="M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2M12 4v16M5.8 12h3.4m5.5 0h3.6m-1.8-1.8v3.6"/></symbol>
+  <symbol id="cpu" viewBox="0 0 24 24"><path d="M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3"/></symbol>
+  <symbol id="send" viewBox="0 0 24 24"><path d="m3 11 18-8-7 18-3-8-8-2ZM11 13 21 3"/></symbol>
+  <symbol id="info" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 11v5m0-9v.4"/></symbol>
+</svg>

@@ -17,6 +17,8 @@ from .dashboard import TaskPanel
 class LocalCodingAgentsPlugin(BasePlugin):
     """Run locally installed coding agents with explicit workspace boundaries."""
 
+    log = logger
+
     def __init__(self, ctx, cfg: dict):
         super().__init__(ctx, cfg)
         self.allowed_sessions: set[str] = set()
@@ -40,8 +42,11 @@ class LocalCodingAgentsPlugin(BasePlugin):
         self.workspace_path = self._resolve_workspace(
             self.plugin_cfg.get("workspace_path")
         )
-        self.panel = TaskPanel(self, Path(self.ctx.get_plugin_data_dir()))
+        self.panel = await asyncio.to_thread(self._load_panel)
         logger.info("CC Bridge task panel initialized")
+
+    def _load_panel(self):
+        return TaskPanel(self, Path(self.ctx.get_plugin_data_dir()))
 
     async def terminate(self):
         if self.panel:
@@ -190,7 +195,9 @@ class LocalCodingAgentsPlugin(BasePlugin):
                 5,
             )
         except Exception:
-            logger.warning("CC Bridge completion notice could not be delivered")
+            logger.exception(
+                "CC Bridge completion notice failed for task %s", record["id"]
+            )
 
     @register.page(
         "/dashboard",
@@ -255,10 +262,12 @@ class LocalCodingAgentsPlugin(BasePlugin):
     async def task_cancel(self, task_id: str):
         panel = self._require_panel()
         record = next((r for r in panel.records if r["id"] == task_id), None)
-        if record is None or record["status"] not in {"running", "queued"}:
+        if record is None:
             raise HTTPException(409, "Task is no longer active")
         try:
-            return await panel.cancel(record["sid"])
+            return await panel.cancel(record["sid"], task_id)
+        except LookupError as exc:
+            raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(403, str(exc)) from exc
 

@@ -2,12 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {messages} from '../web/js/i18n.js';
+import {renderDiff} from '../web/js/diff.js';
 
 test('Chinese and English have matching translation keys',()=>{assert.deepEqual(Object.keys(messages.en).sort(),Object.keys(messages.zh).sort());});
 test('page translations exist and rendering uses textContent',async()=>{
  const html=await readFile(new URL('../web/index.html',import.meta.url),'utf8');
  for(const [,key] of html.matchAll(/data-i18n="([^"]+)"/g)) assert.ok(messages.en[key] && messages.zh[key]);
  const js=await readFile(new URL('../web/js/app.js',import.meta.url),'utf8');
+ const diff=await readFile(new URL('../web/js/diff.js',import.meta.url),'utf8');
+ assert.ok(!diff.includes('innerHTML'));
  assert.ok(!js.includes('innerHTML'));
 });
 test('API uses host session cookie and preserves exact plugin route',async()=>{
@@ -22,17 +25,64 @@ test('API uses host session cookie and preserves exact plugin route',async()=>{
  assert.ok(!request[0].includes('token'));
 });
 
-test('switching sessions ignores stale task details and pending submit responses',async()=>{
+function installPageFixture() {
  class Element {
   constructor(){this.value='';this.textContent='';this.children=[];this.dataset={};}
   replaceChildren(...children){this.children=children;}
   setAttribute(){}
+  showModal(){this.open=true;}
  }
  const elements=new Map();
  const get=id=>{if(!elements.has(id)) elements.set(id,new Element());return elements.get(id);};
  globalThis.document={getElementById:get,documentElement:{},querySelectorAll:()=>[],createElement:()=>new Element()};
  Object.defineProperty(globalThis,'navigator',{configurable:true,value:{language:'en'}});
  globalThis.location={pathname:'/page/plugin/kira-ai-plugin-cc-bridge/dashboard/'};
+ return get;
+}
+
+test('diff preview keeps text literal and numbers both sides across hunks',()=>{
+ const get=installPageFixture();
+ const preview=get('diff');
+ const patch=[
+  '--- a/one.txt','+++ b/one.txt','@@ -8 +8,2 @@','-old','+<img onerror="test">','+new',
+  '--- a/two.txt','+++ b/two.txt','@@ -19,2 +21,2 @@',' context','--- removed','+++ added',''
+ ].join('\n');
+ assert.deepEqual(renderDiff(preview,patch,''),{added:3,removed:2});
+ const rows=preview.children;
+ assert.equal(rows[0].textContent,'one.txt');
+ assert.equal(rows[3].textContent,'+<img onerror="test">');
+ assert.equal(rows[5].textContent,'two.txt');
+ assert.equal(rows[7].dataset.lines.trim().split(/\s+/).join(','),'19,21');
+ assert.equal(rows[8].className,'deletion');
+ assert.equal(rows[9].dataset.lines.trim(),'22');
+ assert.deepEqual(renderDiff(preview,'','No changes'),{added:0,removed:0});
+ assert.equal(preview.textContent,'No changes');
+});
+
+test('session picker filters tasks and updates the queue action',async()=>{
+ const get=installPageFixture();
+ const timer=globalThis.setTimeout;
+ globalThis.setTimeout=()=>0;
+ const tasks=['running','completed'].map((status,index)=>({
+  id:String(index),sid:'chat:'+index,status,instruction:'task',created:1,agent:'codex'
+ }));
+ globalThis.fetch=async()=>({ok:true,json:async()=>({tasks,sessions:tasks.map(r=>r.sid)})});
+ try {
+  await import('../web/js/app.js?picker');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(get('sessions').children.length,3);
+  for(const [sid,label] of [['chat:0','queue'],['chat:1','submit'],['','submit']]){
+   get('sessions').value=sid;
+   get('sessions').onchange();
+   assert.equal(get('session').value,sid);
+   assert.equal(get('history').children.length,sid?1:2);
+   assert.equal(get('submit-label').textContent,messages.en[label]);
+  }
+ } finally {globalThis.setTimeout=timer;}
+});
+
+test('switching sessions ignores stale task details and pending submit responses',async()=>{
+ const get=installPageFixture();
  const realTimeout=globalThis.setTimeout;
  globalThis.setTimeout=()=>0;
  let resolveDetail,resolveSubmit;
@@ -61,4 +111,34 @@ test('switching sessions ignores stale task details and pending submit responses
   assert.equal(get('session').value,'chat:2');
   assert.equal(get('prompt').value,'new session draft');
  }finally{globalThis.setTimeout=realTimeout;}
+});
+
+test('embedded interrupt dialog only cancels the confirmed task',async()=>{
+ const get=installPageFixture();
+ const realTimeout=globalThis.setTimeout;
+ globalThis.setTimeout=()=>0;
+ const requests=[];
+ const task={id:'first',sid:'chat:1',agent:'codex',status:'running',instruction:'go',created:1,offset:0,output:'',diff:''};
+ globalThis.fetch=async(url,options)=>{
+  if(options.method==='POST') requests.push(url);
+  return {ok:true,json:async()=>url.endsWith('/tasks') ? {sessions:[task.sid],tasks:[task]} : task};
+ };
+ const tick=()=>new Promise(resolve=>setImmediate(resolve));
+ try {
+  await import('../web/js/app.js?dialog'); await tick();
+  get('history').children[0].onclick(); await tick();
+  const dialog=get('interrupt');
+  get('cancel').onclick();
+  assert.equal(dialog.open,true);
+  dialog.returnValue='keep'; await dialog.onclose();
+  assert.deepEqual(requests,[]);
+  get('cancel').onclick();
+  dialog.returnValue='interrupt'; await dialog.onclose();
+  assert.deepEqual(requests,['/api/plugin/kira-ai-plugin-cc-bridge/tasks/first/cancel']);
+  get('cancel').onclick();
+  assert.equal(dialog.returnValue,'');
+  get('session').value='chat:2'; get('session').oninput();
+  dialog.returnValue='interrupt'; await dialog.onclose();
+  assert.equal(requests.length,1);
+ } finally {globalThis.setTimeout=realTimeout;}
 });
