@@ -116,7 +116,6 @@ async def test_api_incremental_output_whitelist_and_tool_scope(plugin_module):
                 output="你好🌧abc",
                 offset=6,
                 result="done",
-                diff="",
                 instruction="x",
             ),
             dict(

@@ -3,10 +3,11 @@ import importlib.util
 import json
 import logging
 import os
-import subprocess
+import sqlite3
 import sys
 import threading
 import uuid
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -16,12 +17,7 @@ spec = importlib.util.spec_from_file_location(
 )
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-TaskPanel, redact, snapshot, changes = (
-    module.TaskPanel,
-    module.redact,
-    module.snapshot,
-    module.changes,
-)
+TaskPanel, redact = module.TaskPanel, module.redact
 
 
 def assert_windows_exit(pid):
@@ -127,7 +123,7 @@ async def test_cancel_before_worker_starts(setup):
 
 
 @pytest.mark.asyncio
-async def test_timeout_stops_queue_and_captures_diff(setup):
+async def test_timeout_stops_queue_and_leaves_edits(setup):
     plugin, panel = setup
     plugin.timeout_seconds = 1
     plugin.script = "from pathlib import Path; import time; Path('example.txt').write_text('changed\\n'); time.sleep(10)"
@@ -135,7 +131,7 @@ async def test_timeout_stops_queue_and_captures_diff(setup):
     await panel.submit("chat:1", "codex", "two", queue=True)
     await finished(panel)
     assert [r["status"] for r in panel.records] == ["timed_out", "cancelled"]
-    assert "+changed" in panel.records[0]["diff"]
+    assert (plugin.workspace_path / "example.txt").read_text() == "changed\n"
     assert len(plugin.notices) == 1
 
 
@@ -174,7 +170,7 @@ async def test_restart_marks_pending_and_never_replays(setup):
     assert not reloaded.workers and not reloaded._prompts
 
 
-def test_redaction_limits_and_symlinks(setup, tmp_path):
+def test_redaction_limits(setup):
     _, panel = setup
     r = dict(output="", result="", offset=0, truncated=False)
     payload = {
@@ -187,12 +183,6 @@ def test_redaction_limits_and_symlinks(setup, tmp_path):
     panel.consume(r, json.dumps(payload).encode(), {}, "codex")
     assert "secret" not in r["output"] and "ghp_abcdef" not in r["output"]
     assert len(r["output"]) == 50000 and r["truncated"]
-    (tmp_path / ".env").write_text("secret")
-    (tmp_path / "file.txt").write_text("safe\n")
-    if os.name != "nt":
-        (tmp_path / "link").symlink_to(tmp_path / ".env")
-    assert ".env" not in snapshot(tmp_path) and "link" not in snapshot(tmp_path)
-    assert "+safe" in changes({}, {"file.txt": "safe\n"})
     assert "private" not in redact(
         "-----BEGIN PRIVATE KEY-----private-----END PRIVATE KEY-----"
     )
@@ -315,7 +305,7 @@ async def test_close_before_worker_starts_and_non_string_agent(setup):
 
 
 @pytest.mark.asyncio
-async def test_shared_directory_fifo_and_diff(setup):
+async def test_shared_directory_fifo(setup):
     plugin, panel = setup
     file = plugin.workspace_path / "existing.txt"
     file.write_text("uncommitted", encoding="utf8")
@@ -331,8 +321,6 @@ print(json.dumps(dict(type='result',result=text,session_id=str(uuid.uuid4()))))
     await panel.submit("chat:1", "codex", "C", queue=True)
     await finished(panel)
     assert file.read_text() == "uncommitted A B C"
-    assert "-uncommitted A" in panel.records[1]["diff"]
-    assert "+uncommitted A B" in panel.records[1]["diff"]
     assert not (plugin.workspace_path / ".git").exists()
 
 
@@ -387,37 +375,60 @@ async def test_new_submission_during_failed_notice_survives(setup, monkeypatch):
     assert not panel._prompts
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX FIFO")
-def test_snapshot_skips_fifo(tmp_path):
-    os.mkfifo(tmp_path / "pipe")
-    (tmp_path / "regular").write_text("ok")
-    # Bound the test even if a future regression blocks in open().
-    check = """from dashboard import snapshot
-from pathlib import Path
-import sys
-assert snapshot(Path(sys.argv[1])) == {"regular": "ok"}
-"""
-    subprocess.run(
-        [sys.executable, "-c", check, str(tmp_path)],
-        cwd=Path(__file__).parents[1],
-        check=True,
-        timeout=5,
-    )
+@pytest.mark.asyncio
+async def test_sqlite_only_updates_changed_rows(setup):
+    plugin, panel = setup
+    await panel.submit("chat:1", "codex", "first")
+    await finished(panel)
+    with closing(sqlite3.connect(panel.store.path)) as db:
+        db.executescript("""
+            CREATE TRIGGER keep_first BEFORE UPDATE ON tasks
+            WHEN OLD.instruction='first' BEGIN SELECT RAISE(ABORT, 'rewrote first task'); END;
+            CREATE TRIGGER keep_session BEFORE UPDATE ON sessions
+            WHEN OLD.sid='chat:1' BEGIN SELECT RAISE(ABORT, 'rewrote first session'); END;
+        """)
+    await panel.submit("chat:2", "claude", "next")
+    await finished(panel)
+    reloaded = TaskPanel(plugin, panel.data)
+    assert reloaded.records == panel.records
+    assert reloaded.sessions == panel.sessions
+    assert [r["result"] for r in reloaded.records] == ["first", "next"]
 
 
 @pytest.mark.asyncio
-async def test_diff_timeout_preserves_result_and_delivers_notice(setup, monkeypatch):
+async def test_sqlite_transaction_rollback_and_retry(setup):
     plugin, panel = setup
-    release = threading.Event()
-    monkeypatch.setattr(module, "DIFF_TIMEOUT", 0.05)
-    monkeypatch.setattr(module, "_workspace_diff", lambda *_: release.wait(2))
-    try:
-        await panel.submit("chat:1", "codex", "work")
-        await finished(panel)
-        assert plugin.notices[0]["status"] == "completed"
-        assert plugin.notices[0]["diff_unavailable"]
-    finally:
-        release.set()
+    await panel.submit("chat:1", "codex", "first")
+    await finished(panel)
+    panel.records[0]["result"] = "updated"
+    panel.sessions["chat:1"]["agents"]["codex"] = None
+    with closing(sqlite3.connect(panel.store.path)) as db:
+        db.execute("""CREATE TRIGGER reject_session BEFORE UPDATE ON sessions
+                      BEGIN SELECT RAISE(ABORT, 'blocked'); END""")
+        with pytest.raises(sqlite3.IntegrityError, match="blocked"):
+            await panel.save()
+        assert db.execute("SELECT result FROM tasks").fetchone() == ("first",)
+        db.execute("DROP TRIGGER reject_session")
+    await panel.save()
+    reloaded = TaskPanel(plugin, panel.data)
+    assert reloaded.records == panel.records
+    assert reloaded.sessions == panel.sessions
+
+
+@pytest.mark.asyncio
+async def test_history_eviction_persists_in_order(setup):
+    plugin, panel = setup
+    await panel.submit("chat:1", "codex", "first")
+    await finished(panel)
+    panel.records.extend(dict(panel.records[0], id=str(i)) for i in range(99))
+    await panel.save()
+    await panel.submit("chat:2", "codex", "newest")
+    await finished(panel)
+    reloaded = TaskPanel(plugin, panel.data)
+    assert len(reloaded.records) == 100
+    assert reloaded.records[0]["id"] == "0"
+    assert reloaded.records[-1]["result"] == "newest"
+    assert reloaded.records == panel.records
 
 
 @pytest.mark.asyncio
@@ -437,22 +448,22 @@ async def test_missing_uuid_survives_history_eviction_and_restart(setup):
 
 
 @pytest.mark.asyncio
-async def test_cancelled_write_finishes_before_next_snapshot(setup, monkeypatch):
+async def test_cancelled_write_finishes_before_next_transaction(setup, monkeypatch):
     _, panel = setup
     started = asyncio.Event()
     release = threading.Event()
     loop = asyncio.get_running_loop()
-    write = panel._write_state
-    snapshots = []
+    write = panel.store.write
+    writes = []
 
     def slow_write(records, sessions):
         assert threading.current_thread() is not threading.main_thread()
-        snapshots.append(sessions)
+        writes.append(sessions)
         loop.call_soon_threadsafe(started.set)
         assert release.wait(3)
         return write(records, sessions)
 
-    monkeypatch.setattr(panel, "_write_state", slow_write)
+    monkeypatch.setattr(panel.store, "write", slow_write)
     panel.sessions["chat:1"] = {"agents": {}, "config": "cfg"}
     first = asyncio.create_task(panel.save())
     await asyncio.wait_for(started.wait(), 2)
@@ -464,10 +475,8 @@ async def test_cancelled_write_finishes_before_next_snapshot(setup, monkeypatch)
     with pytest.raises(asyncio.CancelledError):
         await first
     await second
-    assert snapshots[0]["chat:1"]["agents"] == {}
-    assert (
-        json.loads(panel.state.read_text(encoding="utf8"))["sessions"] == panel.sessions
-    )
+    assert writes[0]["chat:1"]["agents"] == {}
+    assert TaskPanel(panel.plugin, panel.data).sessions == panel.sessions
 
 
 @pytest.mark.asyncio
@@ -484,7 +493,7 @@ sys.exit(19)
     assert "exit 19" in plugin.notices[0]["result"]
     assert plugin.notices[0]["failure"] == "cliFailed"
     assert plugin.notices[0]["exit_code"] == 19
-    assert "diagnostic detail" not in panel.state.read_text(encoding="utf8")
+    assert "diagnostic detail" not in str(TaskPanel(plugin, panel.data).records)
 
 
 @pytest.mark.asyncio
@@ -504,19 +513,16 @@ async def test_surrogates_cannot_break_other_sessions(setup):
     plugin, panel = setup
     plugin.script = r"""import json, sys
 sys.stdin.read()
-if sys.platform != 'win32': open(b'bad-\xff.txt','w').write('changed\n')
 print(json.dumps({'type':'result','result':'ok\ud800🌧'}))
 """
     await panel.submit("chat:1", "claude", "first")
     await finished(panel)
     first = panel.records[0]
     assert first["result"] == "ok\\ud800🌧"
-    if os.name != "nt":
-        assert "bad-\\udcff.txt" in first["diff"]
     await panel.submit("chat:2", "codex", "next")
     await finished(panel)
     assert all(r["status"] == "completed" for r in panel.records)
-    assert json.loads(panel.state.read_text(encoding="utf8"))["tasks"] == panel.records
+    assert TaskPanel(plugin, panel.data).records == panel.records
 
 
 @pytest.mark.asyncio
@@ -559,5 +565,5 @@ async def test_stderr_logged_in_order_off_loop(setup, monkeypatch):
     await panel.submit("chat:1", "codex", "diagnostics")
     await finished(panel)
     assert "".join(chunks) == expected
-    assert "日志" not in panel.state.read_text(encoding="utf8")
+    assert "日志" not in str(TaskPanel(plugin, panel.data).records)
     assert panel.records[0]["status"] == "completed"

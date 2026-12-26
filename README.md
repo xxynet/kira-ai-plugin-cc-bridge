@@ -40,32 +40,32 @@ Codex remains `read-only` by default; only `read-only` and `workspace-write` are
 Open **CC Tasks** in the KiraAI sidebar. The page and all API endpoints use the host's default JWT/session-cookie authentication. There is no plugin token, credential in a URL, public stream, or additional login. The panel is an **administrator/operator** interface: authenticated host administrators can inspect all allowlisted chats. It does not provide per-user tenant authorization.
 
 1. Select/type an allowlisted KiraAI session ID and choose Codex or Claude Code. With `*`, type the intended chat ID explicitly.
-2. Submit an instruction. History appears on the left; select a task to inspect its state, incremental assistant output, and task-specific changes on the right.
+2. Submit an instruction. History appears on the left; select a task to inspect its state and incremental assistant output on the right.
 3. Submit another instruction while running to **queue a new turn**. It executes only after the active task succeeds, with the same agent and explicit CLI session UUID. It does not alter or inject stdin into the active CLI turn. Switching agents while a task/queue exists is rejected. Idle submissions resume that agent's stored conversation for the selected chat; neither CLI ever uses `--last`/global “continue”. If a completed task provided no usable session ID, continuation fails closed.
 4. **Interrupt and clear queue** stops the CLI process tree and cancels pending instructions for that chat. Failure and timeout also cancel its queue. Review partial edits before explicitly submitting again; cancellation does not roll back files.
 
-Output is polled every second using character offsets (Python Unicode code points, including emoji). Updates follow CLI assistant-message events, not token-level streaming. Tool arguments, reasoning events, and raw stderr are excluded. A silent CLI can remain “running” without output. Changes are calculated from before/after text snapshots, including failed/cancelled tasks, after the process has stopped; they do not accumulate unrelated earlier turns. There is no interactive terminal, approval prompt UI, automatic commit or rollback.
+Output is polled every second using character offsets (Python Unicode code points, including emoji). Updates follow CLI assistant-message events, not token-level streaming. Tool arguments, reasoning events, and raw stderr are excluded. A silent CLI can remain “running” without output. There is no interactive terminal, approval prompt UI, automatic commit or rollback.
 
 Additional LLM-native tools: `coding_task_status()` queries only the caller's chat; `append_coding_task(agent, instruction)` explicitly queues/resumes; `cancel_coding_task()` cancels only that chat. The original submit tools still reject a second running task rather than silently enqueueing. Completed, failed, timed-out and running-cancelled tasks publish a bounded completion notice to the original chat. Queued tasks cancelled before execution do not publish separate notices. Notice delivery is best effort (5-second limit), without replay after restart.
 
 ## API and state
 
-The panel shows failure categories and available exit codes. KiraAI logs include CLI diagnostics, CLI error events and exception details. They can contain credentials and private paths. Restrict log access and review logs before sharing. A diff preview times out after 10 seconds without changing the task result.
+The panel shows failure categories and available exit codes. KiraAI logs include CLI diagnostics, CLI error events and exception details. They can contain credentials and private paths. Restrict log access and review logs before sharing.
 
-One plugin instance runs tasks in submission order. Queue time does not count toward the timeout. CLI conversations and failure handling stay per chat. Concurrent edits from external programs can appear in previews.
+One plugin instance runs tasks in submission order. Queue time does not count toward the timeout. CLI conversations and failure handling stay per chat.
 
 Under `/api/plugin/kira-ai-plugin-cc-bridge` (host authentication required):
 
 | Method / path | Behavior |
 | --- | --- |
-| `GET /tasks` | Bounded history metadata and allowed session IDs; excludes output/diffs. |
+| `GET /tasks` | Bounded history metadata and allowed session IDs; excludes output. |
 | `GET /tasks/{id}?offset=0` | Detail and output suffix; `offset` is the next cursor, `start` is the clamped request cursor. Unknown/denied tasks return 404. |
 | `POST /tasks` | JSON `{sid, agent, instruction, queue: false}`; queue must explicitly be boolean. Returns ID, queued state and queue semantics. |
 | `POST /tasks/{id}/cancel` | Stops the active task and clears its session queue; completed IDs return 409. |
 
-Plugin runtime state lives only under `ctx.get_plugin_data_dir()`. Original pending prompts are held in memory, not persisted by the plugin. History contains redacted instructions, output, results and diffs; redaction is best effort and cannot detect every possible secret. Do not submit credentials. HTML is rendered as text, never executed. Workspaces and native CLI transcripts are **not** sanitized.
+CC Bridge stores task history and CLI session IDs in `tasks.sqlite3` under the plugin data directory. Each save updates changed rows in one transaction. When history fills up, the oldest finished task is removed first. The panel does not scan workspace files. Original pending prompts are held in memory, not persisted by the plugin. History contains redacted instructions, output and results; redaction is best effort and cannot detect every possible secret. Do not submit credentials. HTML is rendered as text, never executed. Workspaces and native CLI transcripts are **not** sanitized.
 
-Limits: 16000 instruction characters; one executing task globally, up to nine pending or running tasks per chat; 32 pending/executing tasks globally; 100 sessions and 100 history records. Output and diffs each stop at 50000 characters. JSONL lines over 64 KiB are dropped; malformed/unknown events are ignored. State is capped at 32 MB by evicting oldest terminal records. Snapshot previews cover at most 200 UTF-8 text files, 128 KB/file and 2 MB total, scanning at most 2000 directories. Symlinks, credential-like filenames, binaries, `.git`, `node_modules`, `.venv` and caches are excluded. This is a review preview, not a complete patch/export. Disk usage of native CLI transcripts is administrator-managed and is not capped by the history limit.
+Limits: 16000 instruction characters; one executing task globally, up to nine pending or running tasks per chat; 32 pending/executing tasks globally; 100 sessions and 100 history records. Output stops at 50000 characters. JSONL lines over 64 KiB are dropped; malformed/unknown events are ignored. Disk usage of native CLI transcripts is administrator-managed and is not capped by the history limit.
 
 On shutdown or parent exit, Windows uses a Job Object to stop child processes. Linux and macOS use process groups, which detached processes can escape. Restart marks unfinished tasks interrupted without replay. Unsaved output may be lost and edits remain on disk. Only allow trusted chats and review CLI permissions and sensitive files in the workspace.
 

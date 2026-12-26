@@ -2,15 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {messages} from '../web/js/i18n.js';
-import {renderDiff} from '../web/js/diff.js';
 
 test('Chinese and English have matching translation keys',()=>{assert.deepEqual(Object.keys(messages.en).sort(),Object.keys(messages.zh).sort());});
 test('page translations exist and rendering uses textContent',async()=>{
  const html=await readFile(new URL('../web/index.html',import.meta.url),'utf8');
  for(const [,key] of html.matchAll(/data-i18n="([^"]+)"/g)) assert.ok(messages.en[key] && messages.zh[key]);
  const js=await readFile(new URL('../web/js/app.js',import.meta.url),'utf8');
- const diff=await readFile(new URL('../web/js/diff.js',import.meta.url),'utf8');
- assert.ok(!diff.includes('innerHTML'));
  assert.ok(!js.includes('innerHTML'));
 });
 test('API uses host session cookie and preserves exact plugin route',async()=>{
@@ -39,25 +36,6 @@ function installPageFixture() {
  globalThis.location={pathname:'/page/plugin/kira-ai-plugin-cc-bridge/dashboard/'};
  return get;
 }
-
-test('diff preview keeps text literal and numbers both sides across hunks',()=>{
- const get=installPageFixture();
- const preview=get('diff');
- const patch=[
-  '--- a/one.txt','+++ b/one.txt','@@ -8 +8,2 @@','-old','+<img onerror="test">','+new',
-  '--- a/two.txt','+++ b/two.txt','@@ -19,2 +21,2 @@',' context','--- removed','+++ added',''
- ].join('\n');
- assert.deepEqual(renderDiff(preview,patch,''),{added:3,removed:2});
- const rows=preview.children;
- assert.equal(rows[0].textContent,'one.txt');
- assert.equal(rows[3].textContent,'+<img onerror="test">');
- assert.equal(rows[5].textContent,'two.txt');
- assert.equal(rows[7].dataset.lines.trim().split(/\s+/).join(','),'19,21');
- assert.equal(rows[8].className,'deletion');
- assert.equal(rows[9].dataset.lines.trim(),'22');
- assert.deepEqual(renderDiff(preview,'','No changes'),{added:0,removed:0});
- assert.equal(preview.textContent,'No changes');
-});
 
 test('session picker filters tasks and updates the queue action',async()=>{
  const get=installPageFixture();
@@ -107,7 +85,7 @@ for(const kind of ['evicted','404']){
   const timer=globalThis.setTimeout;
   let poll, removed=false, reads=0;
   globalThis.setTimeout=fn=>{poll=fn;};
-  const task={id:'one',sid:'A',status:'running',created:1,agent:'codex',instruction:'private',output:'secret',diff:'diff',offset:6};
+  const task={id:'one',sid:'A',status:'running',created:1,agent:'codex',instruction:'private',output:'secret',offset:6};
   globalThis.fetch=async url=>{
    if(url.endsWith('/tasks'))return {ok:true,json:async()=>({tasks:removed && kind==='evicted'?[]:[task],sessions:['A']})};
    reads++;
@@ -124,7 +102,6 @@ for(const kind of ['evicted','404']){
    assert.equal(reads,kind==='evicted'?1:2);
    assert.equal(get('detail').hidden,true);
    assert.equal(get('output').textContent,'');
-   assert.equal(get('diff').textContent,'');
    assert.equal(get('connection').dataset.state,'online');
   }finally{globalThis.setTimeout=timer;}
  });
@@ -138,7 +115,7 @@ test('switching sessions ignores stale task details and pending submit responses
  const task={id:'task-1',sid:'chat:1',agent:'codex',status:'running',created:1,instruction:'first'};
  globalThis.fetch=async(url,options)=>{
   if(options.method==='POST') return new Promise(resolve=>{resolveSubmit=()=>resolve({ok:true,json:async()=>({id:'task-1'})});});
-  if(url.includes('/tasks/task-1')) return new Promise(resolve=>{resolveDetail=()=>resolve({ok:true,json:async()=>({...task,output:'old session output',offset:18,diff:''})});});
+  if(url.includes('/tasks/task-1')) return new Promise(resolve=>{resolveDetail=()=>resolve({ok:true,json:async()=>({...task,output:'old session output',offset:18})});});
   return {ok:true,json:async()=>({sessions:['chat:1','chat:2'],tasks:[task]})};
  };
  const tick=()=>new Promise(resolve=>setImmediate(resolve));
@@ -167,7 +144,7 @@ test('embedded interrupt dialog only cancels the confirmed task',async()=>{
  const realTimeout=globalThis.setTimeout;
  globalThis.setTimeout=()=>0;
  const requests=[];
- const task={id:'first',sid:'chat:1',agent:'codex',status:'running',instruction:'go',created:1,offset:0,output:'',diff:''};
+ const task={id:'first',sid:'chat:1',agent:'codex',status:'running',instruction:'go',created:1,offset:0,output:''};
  globalThis.fetch=async(url,options)=>{
   if(options.method==='POST') requests.push(url);
   return {ok:true,json:async()=>url.endsWith('/tasks') ? {sessions:[task.sid],tasks:[task]} : task};

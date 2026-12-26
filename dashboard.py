@@ -5,22 +5,21 @@ from __future__ import annotations
 import asyncio
 import codecs
 import copy
-import difflib
 import hashlib
 import json
 import os
 import re
 import shutil
 import signal
-import stat
+import sqlite3
 import sys
 import time
 import uuid
+from contextlib import closing
 from pathlib import Path
 
 LIMIT = 50000
 ACTIVE = {"queued", "running"}
-DIFF_TIMEOUT = 10
 
 
 class TaskError(Exception):
@@ -59,7 +58,7 @@ async def _launch(*command, **options):
 
 
 def redact(text: str) -> str:
-    # JSON escapes and POSIX filenames may contain isolated surrogates.
+    # JSON escapes may contain isolated surrogates.
     text = text.encode("utf-8", "backslashreplace").decode("utf-8")
     text = re.sub(
         r"-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)",
@@ -79,87 +78,82 @@ def redact(text: str) -> str:
     )
 
 
-def _is_link(path):
-    try:
-        info = path.lstat()
-    except OSError:
-        return True
-    return stat.S_ISLNK(info.st_mode) or bool(
-        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-    )
+class TaskStore:
+    """Run SQLite operations on worker threads, with one writer per panel."""
 
-
-def snapshot(root: Path) -> dict[str, str]:
-    """Never follow symlinks; omit credentials, binaries and oversized files."""
-    result = {}
-    total = 0
-    visited = 0
-    for directory, dirs, files in os.walk(root, followlinks=False):
-        visited += 1
-        if visited > 2000:
-            break
-        dirs[:] = sorted(
-            d
-            for d in dirs
-            if d.lower() not in {".git", "node_modules", ".venv", "__pycache__"}
-            and not _is_link(Path(directory) / d)
-        )
-        for name in sorted(files):
-            path = Path(directory) / name
-            if _is_link(path) or re.search(
-                r"(?i)(^\.env|secret|credential|token|\.pem$|\.key$)", name
-            ):
-                continue
-            try:
-                if len(result) >= 200:
-                    return result
-                info = path.lstat()
-                budget = min(128000, 2000000 - total)
-                if not stat.S_ISREG(info.st_mode) or info.st_size > budget:
-                    continue
-                # A file can be replaced between lstat and open.
-                flags = os.O_RDONLY | (
-                    os.O_BINARY if os.name == "nt" else os.O_NONBLOCK | os.O_NOFOLLOW
-                )
-                with os.fdopen(os.open(path, flags), "rb") as stream:
-                    opened = os.fstat(stream.fileno())
-                    if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(
-                        info, opened
-                    ):
-                        continue
-                    data = stream.read(budget + 1)
-                if len(data) > budget or b"\0" in data:
-                    continue
-                result[path.relative_to(root).as_posix()] = data.decode("utf-8")
-                total += len(data)
-            except (OSError, UnicodeError):
-                continue
-    return result
-
-
-def changes(before: dict, after: dict) -> str:
-    parts = []
-    size = 0
-    for name in sorted(before.keys() | after.keys()):
-        if before.get(name) == after.get(name):
-            continue
-        diff = "".join(
-            difflib.unified_diff(
-                before.get(name, "").splitlines(True),
-                after.get(name, "").splitlines(True),
-                fromfile="a/" + name,
-                tofile="b/" + name,
+    def __init__(self, path):
+        self.path = path
+        with closing(sqlite3.connect(path)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("""CREATE TABLE IF NOT EXISTS tasks (
+                seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL,
+                sid TEXT NOT NULL, agent TEXT NOT NULL, instruction TEXT NOT NULL,
+                created REAL NOT NULL, started REAL, ended REAL, status TEXT NOT NULL,
+                output TEXT NOT NULL, result TEXT NOT NULL, truncated INTEGER NOT NULL,
+                failure TEXT, exit_code INTEGER, cli_error INTEGER
+            )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS sessions (
+                sid TEXT PRIMARY KEY, config TEXT NOT NULL, agents TEXT NOT NULL
+            )""")
+            db.execute(
+                """UPDATE tasks SET status='interrupted', ended=?
+                          WHERE status IN ('queued', 'running')""",
+                (time.time(),),
             )
-        )
-        parts.append(diff[: LIMIT - size])
-        size += len(diff)
-        if size >= LIMIT:
-            break
-    return redact("".join(parts))[:LIMIT]
+            self.tasks = {}
+            for row in db.execute("SELECT * FROM tasks ORDER BY seq"):
+                record = {
+                    k: row[k] for k in row.keys() if k != "seq" and row[k] is not None
+                }
+                record["offset"] = len(record["output"])
+                record["truncated"] = bool(record["truncated"])
+                if "cli_error" in record:
+                    record["cli_error"] = bool(record["cli_error"])
+                self.tasks[record["id"]] = record
+            self.sessions = {
+                row["sid"]: {
+                    "config": row["config"],
+                    "agents": json.loads(row["agents"]),
+                }
+                for row in db.execute("SELECT * FROM sessions")
+            }
 
-
-def _workspace_diff(before, root):
-    return changes(before, snapshot(root))
+    def write(self, records, sessions):
+        tasks = {r["id"]: r for r in records}
+        removed = self.tasks.keys() - tasks.keys()
+        changed = [r for key, r in tasks.items() if self.tasks.get(key) != r]
+        updated = [
+            (sid, session["config"], json.dumps(session["agents"]))
+            for sid, session in sessions.items()
+            if self.sessions.get(sid) != session
+        ]
+        if not (removed or changed or updated):
+            return
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.executemany("DELETE FROM tasks WHERE id=?", [(key,) for key in removed])
+            db.executemany(
+                """INSERT INTO tasks
+                (id,sid,agent,instruction,created,started,ended,status,output,result,truncated,failure,exit_code,cli_error)
+                VALUES (:id,:sid,:agent,:instruction,:created,:started,:ended,:status,:output,:result,:truncated,:failure,:exit_code,:cli_error)
+                ON CONFLICT(id) DO UPDATE SET
+                    started=excluded.started, ended=excluded.ended, status=excluded.status,
+                    output=excluded.output, result=excluded.result, truncated=excluded.truncated,
+                    failure=excluded.failure, exit_code=excluded.exit_code, cli_error=excluded.cli_error""",
+                (
+                    dict.fromkeys(
+                        ("started", "ended", "failure", "exit_code", "cli_error")
+                    )
+                    | r
+                    for r in changed
+                ),
+            )
+            db.executemany(
+                """INSERT INTO sessions (sid,config,agents) VALUES (?,?,?)
+                ON CONFLICT(sid) DO UPDATE SET config=excluded.config, agents=excluded.agents""",
+                updated,
+            )
+        self.tasks = tasks
+        self.sessions = sessions
 
 
 class TaskPanel:
@@ -171,46 +165,15 @@ class TaskPanel:
         data = self.data
         data.mkdir(parents=True, exist_ok=True, mode=0o700)
         data.chmod(0o700)
-        self.records: list[dict] = []
-        self.sessions: dict[str, dict] = {}
+        self.store = TaskStore(data / "tasks.sqlite3")
+        self.records = [r.copy() for r in self.store.tasks.values()]
+        self.sessions = copy.deepcopy(self.store.sessions)
         self.workers: dict[str, asyncio.Task] = {}
         self.stopping: set[str] = set()
         self.closing = False
         self.lock = asyncio.Condition()
         self.owner = None
         self._save_lock = asyncio.Lock()
-        self.state = data / "tasks.json"
-        if self.state.exists():
-            if self.state.stat().st_size > 32000000:
-                raise ValueError("CC Bridge state exceeds size limit")
-            stored = json.loads(self.state.read_text(encoding="utf-8"))
-            self.records = stored.get("tasks", [])[-100:]
-            self.sessions = stored.get("sessions", {})
-            for record in self.records:
-                if record["status"] in ACTIVE:
-                    record["status"] = "interrupted"
-                    record["ended"] = time.time()
-        self._write_state(self.records, self.sessions)
-
-    def _write_state(self, records, sessions):
-        evicted = set()
-        while True:
-            encoded = json.dumps(
-                {"tasks": records, "sessions": sessions}, ensure_ascii=False
-            ).encode("utf-8")
-            if len(encoded) <= 32000000:
-                break
-            old = next((r for r in records if r["status"] not in ACTIVE), None)
-            if old is None:
-                raise ValueError("CC Bridge active state exceeds size limit")
-            evicted.add(old["id"])
-            records.remove(old)
-        temporary = self.data / "tasks.tmp"
-        with temporary.open("wb") as stream:
-            temporary.chmod(0o600)
-            stream.write(encoded)
-        temporary.replace(self.state)
-        return evicted
 
     async def save(self):
         async with self._save_lock:
@@ -218,16 +181,14 @@ class TaskPanel:
             records = [r.copy() for r in self.records]
             sessions = copy.deepcopy(self.sessions)
             write = asyncio.create_task(
-                asyncio.to_thread(self._write_state, records, sessions)
+                asyncio.to_thread(self.store.write, records, sessions)
             )
             try:
-                evicted = await asyncio.shield(write)
+                await asyncio.shield(write)
             except asyncio.CancelledError:
-                # A cancelled await does not stop a filesystem write in a thread.
+                # A cancelled await does not stop a transaction in a thread.
                 await write
                 raise
-            if evicted:
-                self.records[:] = [r for r in self.records if r["id"] not in evicted]
 
     def allowed(self, sid):
         if (
@@ -287,7 +248,6 @@ class TaskPanel:
                 created=time.time(),
                 output="",
                 offset=0,
-                diff="",
                 result="",
                 truncated=False,
             )
@@ -355,17 +315,11 @@ class TaskPanel:
                     self.owner = sid
                     self.allowed(sid)
                     current.update(status="running", started=time.time())
-                await self.save()
-                before = None
-
-                async def execute_task(record=current):
-                    nonlocal before
-                    before = await asyncio.to_thread(snapshot, self.workspace)
-                    return await self.execute(record, self.workspace)
-
                 try:
+                    await self.save()
                     current["status"] = await asyncio.wait_for(
-                        execute_task(), self.plugin.timeout_seconds
+                        self.execute(current, self.workspace),
+                        self.plugin.timeout_seconds,
                     )
                     if current["status"] == "completed":
                         self.sessions[sid]["agents"].setdefault(current["agent"], None)
@@ -393,19 +347,6 @@ class TaskPanel:
                         )
                     current["ended"] = time.time()
                     self._prompts.pop(current["id"], None)
-                    if before is not None:
-                        try:
-                            current["diff"] = await asyncio.wait_for(
-                                asyncio.to_thread(
-                                    _workspace_diff, before, self.workspace
-                                ),
-                                DIFF_TIMEOUT,
-                            )
-                        except Exception:
-                            self.plugin.log.exception(
-                                "Diff unavailable for task %s", current["id"]
-                            )
-                            current["diff_unavailable"] = True
                     await self.save()
                 async with self.lock:
                     self.owner = None
@@ -601,7 +542,7 @@ class TaskPanel:
                 raise LookupError("Task is no longer active")
             if sid in self.stopping or self.closing:
                 raise ValueError("Session is already stopping")
-            # A terminal task may still be computing its diff or publishing its notice.
+            # A terminal task may still be publishing its notice.
             if not any(
                 r["sid"] == sid and r["status"] == "running" for r in self.records
             ):

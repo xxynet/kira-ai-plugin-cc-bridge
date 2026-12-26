@@ -1,13 +1,12 @@
 import {api} from './api.js';
 import {messages} from './i18n.js';
-import {renderDiff} from './diff.js';
 
 const $ = id => document.getElementById(id);
 const bridge = globalThis.PluginPageContext;
 let lang = navigator.language.startsWith('zh') ? 'zh' : 'en';
 let selected = null, detail = null, output = '', cursor = 0, generation = 0;
 let busy = false, connected = null, tasks = [], sessions = [];
-let historyKey, sessionKey, diffKey;
+let historyKey, sessionKey;
 const drafts = new Map();
 let draftSession = '';
 const t = key => messages[lang][key] || key;
@@ -87,9 +86,8 @@ function renderDetail() {
   $('welcome').hidden = !!detail;
   $('cancel').disabled = $('cancel').hidden = !detail || !active(detail);
   if (!detail) {
-    $('instruction').textContent = $('output').textContent = $('diff').textContent = '';
+    $('instruction').textContent = $('output').textContent = '';
     $('welcome-title').textContent = t(selected ? 'loading' : 'welcome');
-    diffKey = null;
     return;
   }
   const r = detail;
@@ -108,15 +106,6 @@ function renderDetail() {
   const text = output || t(active(r) ? 'waiting' : 'noOutput');
   if ($('instruction').textContent !== r.instruction) $('instruction').textContent = r.instruction;
   if ($('output').textContent !== text) $('output').textContent = text;
-  const placeholder = t(r.diff_unavailable ? 'diffUnavailable' : active(r) ? 'pendingDiff' : 'noDiff');
-  const key = r.diff || placeholder;
-  if (diffKey !== key) {
-    diffKey = key;
-    const {added, removed} = renderDiff($('diff'), r.diff, placeholder);
-    $('added').textContent = r.diff ? '+' + added : '';
-    $('removed').textContent = r.diff ? '−' + removed : '';
-  }
-  $('diff-help').hidden = !r.diff;
 }
 
 function switchSession(value, id = null) {

@@ -221,7 +221,7 @@ class LocalCodingAgentsPlugin(BasePlugin):
                 if s != "*" and self._session_is_allowed(s)
             ),
             "tasks": [
-                {k: v for k, v in r.items() if k not in {"output", "diff", "result"}}
+                {k: v for k, v in r.items() if k not in {"output", "result"}}
                 for r in reversed(panel.records)
                 if self._session_is_allowed(r["sid"])
             ],
