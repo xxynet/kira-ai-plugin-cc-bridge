@@ -421,17 +421,14 @@ async def test_diff_timeout_preserves_result_and_delivers_notice(setup, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_missing_uuid_survives_old_state_and_history_eviction(setup):
+async def test_missing_uuid_survives_history_eviction_and_restart(setup):
     plugin, panel = setup
     plugin.script = "import sys; sys.stdin.read()"
     await panel.submit("chat:1", "codex", "first")
     await finished(panel)
     assert panel.sessions["chat:1"]["agents"] == {"codex": None}
-    panel.sessions["chat:1"]["agents"].clear()
+    panel.records.clear()
     await panel.save()
-    migrated = TaskPanel(plugin, panel.data)
-    migrated.records.clear()
-    await migrated.save()
     reloaded = TaskPanel(plugin, panel.data)
     await reloaded.submit("chat:1", "codex", "second")
     await finished(reloaded)
@@ -564,22 +561,3 @@ async def test_stderr_logged_in_order_off_loop(setup, monkeypatch):
     assert "".join(chunks) == expected
     assert "日志" not in panel.state.read_text(encoding="utf8")
     assert panel.records[0]["status"] == "completed"
-
-
-@pytest.mark.asyncio
-async def test_previous_clone_session_is_not_resumed(setup):
-    import hashlib
-
-    plugin, panel = setup
-    old_config = hashlib.sha256(
-        json.dumps(plugin.plugin_cfg, sort_keys=True).encode()
-    ).hexdigest()
-    panel.sessions["chat:1"] = {
-        "agents": {"codex": str(uuid.uuid4())},
-        "config": old_config,
-    }
-    await panel.save()
-    reloaded = TaskPanel(plugin, panel.data)
-    await reloaded.submit("chat:1", "codex", "direct")
-    await finished(reloaded)
-    assert plugin.commands == [("codex", None)]

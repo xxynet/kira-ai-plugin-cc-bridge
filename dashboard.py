@@ -190,15 +190,6 @@ class TaskPanel:
                 if record["status"] in ACTIVE:
                     record["status"] = "interrupted"
                     record["ended"] = time.time()
-                # Older task files recorded a missing UUID only in completed history.
-                session = self.sessions.get(record["sid"])
-                if (
-                    session
-                    and record["status"] == "completed"
-                    and record.get("generation")
-                    == session.get("generation", session["config"])
-                ):
-                    session["agents"].setdefault(record["agent"], None)
         self._write_state(self.records, self.sessions)
 
     def _write_state(self, records, sessions):
@@ -281,18 +272,14 @@ class TaskPanel:
                 raise ValueError("Task queue is full")
             if len(self.sessions) >= 100 and sid not in self.sessions:
                 raise ValueError("Session limit reached")
-            # Never resume a CLI conversation from a clone or a different directory.
             config = hashlib.sha256(
-                json.dumps(
-                    [str(self.workspace), self.plugin.plugin_cfg], sort_keys=True
-                ).encode()
+                json.dumps(self.plugin.plugin_cfg, sort_keys=True).encode()
             ).hexdigest()
             session = self.sessions.setdefault(sid, {"agents": {}, "config": config})
             if session["config"] != config:
-                session.update(agents={}, config=config, generation=uuid.uuid4().hex)
+                session.update(agents={}, config=config)
             record = dict(
                 id=uuid.uuid4().hex,
-                generation=session.get("generation", config),
                 sid=sid,
                 agent=agent,
                 instruction=redact(prompt),
