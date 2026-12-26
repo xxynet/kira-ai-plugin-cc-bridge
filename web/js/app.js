@@ -8,6 +8,8 @@ let lang = navigator.language.startsWith('zh') ? 'zh' : 'en';
 let selected = null, detail = null, output = '', cursor = 0, generation = 0;
 let busy = false, connected = null, tasks = [], sessions = [];
 let historyKey, sessionKey, diffKey;
+const drafts = new Map();
+let draftSession = '';
 const t = key => messages[lang][key] || key;
 const active = task => task.status === 'queued' || task.status === 'running';
 const agentName = agent => agent === 'claude' ? 'Claude Code' : 'Codex';
@@ -73,9 +75,8 @@ function renderList() {
     source.textContent = agentName(r.agent) + (sid ? '' : '  ·  ' + r.sid);
     button.replaceChildren(status, time, title, source);
     button.onclick = () => {
-      $('session').value = r.sid;
       $('agent').value = r.agent;
-      select(r.id);
+      switchSession(r.sid, r.id);
     };
     return button;
   }));
@@ -118,7 +119,19 @@ function renderDetail() {
   $('diff-help').hidden = !r.diff;
 }
 
-function select(id) {
+function switchSession(value, id = null) {
+  const sid = value.trim();
+  if (sid !== draftSession) {
+    if ($('prompt').value) drafts.set(draftSession, $('prompt').value);
+    else drafts.delete(draftSession);
+    draftSession = sid;
+    $('prompt').value = drafts.get(sid) || '';
+  }
+  $('session').value = value;
+  select(id);
+}
+
+function resetSelection(id) {
   generation++;
   selected = id;
   detail = null;
@@ -128,6 +141,10 @@ function select(id) {
   renderList();
   renderDetail();
   if (id) $('selected-task')?.scrollIntoView?.({block: 'nearest', inline: 'nearest'});
+}
+
+function select(id) {
+  resetSelection(id);
   return refresh();
 }
 
@@ -138,13 +155,25 @@ async function refresh() {
     if (token !== generation) return;
     tasks = data.tasks;
     sessions = data.sessions;
-    if (selected) {
+    if (selected && !tasks.some(r => r.id === selected)) {
+      resetSelection(null);
+    } else if (selected) {
       const requested = cursor;
-      const r = await api(`/tasks/${encodeURIComponent(selected)}?offset=${requested}`);
-      if (token !== generation || requested !== cursor) return;
-      detail = r;
-      output += r.output;
-      cursor = r.offset;
+      let r;
+      try {
+        r = await api(`/tasks/${encodeURIComponent(selected)}?offset=${requested}`);
+      } catch (error) {
+        if (token !== generation) return;
+        if (error.status !== 404) throw error;
+        tasks = tasks.filter(task => task.id !== selected);
+        resetSelection(null);
+      }
+      if (r) {
+        if (token !== generation || requested !== cursor) return;
+        detail = r;
+        output += r.output;
+        cursor = r.offset;
+      }
     }
     if (connected === false) $('error').textContent = '';
     connected = true;
@@ -161,10 +190,10 @@ async function refresh() {
 
 function showError() { $('error').textContent = t('error'); }
 
-$('session').oninput = () => select(null);
-$('sessions').onchange = () => {
-  $('session').value = $('sessions').value;
-  select(null);
+$('session').oninput = () => switchSession($('session').value);
+$('sessions').onchange = () => switchSession($('sessions').value);
+$('session').onkeydown = e => {
+  if (e.key === 'Enter' && !e.isComposing) e.preventDefault();
 };
 $('language').onchange = () => { lang = $('language').value; translate(); };
 $('prompt').onkeydown = e => {
@@ -176,16 +205,22 @@ $('prompt').onkeydown = e => {
 $('compose').onsubmit = async e => {
   e.preventDefault();
   if (busy) return;
-  busy = $('submit').disabled = true;
   $('error').textContent = '';
   const submittedGeneration = generation;
+  const sid = $('session').value.trim();
+  if (sid !== draftSession) {
+    switchSession($('session').value);
+    return;
+  }
   const instruction = $('prompt').value;
+  busy = $('submit').disabled = true;
   try {
     const r = await api('/tasks', {
-      sid: $('session').value.trim(), agent: $('agent').value, instruction, queue: true,
+      sid, agent: $('agent').value, instruction, queue: true,
     });
+    if (draftSession === sid && $('prompt').value === instruction) $('prompt').value = '';
+    if (drafts.get(sid) === instruction) drafts.delete(sid);
     if (submittedGeneration === generation) {
-      if ($('prompt').value === instruction) $('prompt').value = '';
       await select(r.id);
     } else {
       await refresh();

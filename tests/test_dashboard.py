@@ -188,7 +188,7 @@ def test_redaction_limits_and_symlinks(setup, tmp_path):
             "text": "api_key=secret ghp_abcdef " + "x" * 60000,
         },
     }
-    panel.consume(r, json.dumps(payload).encode(), True, {}, "codex")
+    panel.consume(r, json.dumps(payload).encode(), {}, "codex")
     assert "secret" not in r["output"] and "ghp_abcdef" not in r["output"]
     assert len(r["output"]) == 50000 and r["truncated"]
     (tmp_path / ".env").write_text("secret")
@@ -283,7 +283,7 @@ async def test_live_output_and_missing_id_fail_closed(setup):
     assert len(plugin.commands) == 2
 
 
-def test_claude_events_and_stderr_are_sanitized(setup):
+def test_claude_events_are_sanitized(setup):
     _, panel = setup
     session = str(uuid.uuid4())
     sessions = {}
@@ -303,14 +303,9 @@ def test_claude_events_and_stderr_are_sanitized(setup):
         {"type": "result", "result": "token=private"},
     ]
     for event in events:
-        panel.consume(record, json.dumps(event).encode(), True, sessions, "claude")
-    panel.consume(record, b"Authorization: Bearer sensitive", False, sessions, "claude")
+        panel.consume(record, json.dumps(event).encode(), sessions, "claude")
     assert sessions == {"claude": session}
-    assert (
-        "private" not in record["output"]
-        and "hidden" not in record["output"]
-        and "sensitive" not in record["output"]
-    )
+    assert "private" not in record["output"] and "hidden" not in record["output"]
     assert record["output"].count("[REDACTED]") == 1
 
 
@@ -508,3 +503,66 @@ async def test_stale_cancellation_cannot_stop_new_worker(setup):
         await panel.cancel("chat:1", first["id"])
     await finished(panel)
     assert panel.records[-1]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_surrogates_cannot_break_other_sessions(setup):
+    plugin, panel = setup
+    plugin.script = r"""import json, sys
+sys.stdin.read()
+open(b'bad-\xff.txt','w').write('changed\n')
+print(json.dumps({'type':'result','result':'ok\ud800🌧'}))
+"""
+    await panel.submit("chat:1", "claude", "first")
+    await finished(panel)
+    first = panel.records[0]
+    assert first["result"] == "ok\\ud800🌧"
+    assert "bad-\\udcff.txt" in first["diff"]
+    await panel.submit("chat:2", "codex", "next")
+    await finished(panel)
+    assert all(r["status"] == "completed" for r in panel.records)
+    assert json.loads(panel.state.read_text())["tasks"] == panel.records
+
+
+@pytest.mark.asyncio
+async def test_cancel_queue_during_notice_preserves_completed_task(setup, monkeypatch):
+    plugin, panel = setup
+    started, release = asyncio.Event(), asyncio.Event()
+    original = plugin._panel_notice
+
+    async def delayed(record):
+        started.set()
+        await release.wait()
+        await original(record)
+
+    monkeypatch.setattr(plugin, "_panel_notice", delayed)
+    await panel.submit("chat:1", "codex", "first")
+    queued = await panel.submit("chat:1", "codex", "next", queue=True)
+    await asyncio.wait_for(started.wait(), 3)
+    try:
+        await asyncio.wait_for(panel.cancel("chat:1", queued["id"]), 2)
+    finally:
+        release.set()
+    await finished(panel)
+    assert [r["status"] for r in panel.records] == ["completed", "cancelled"]
+    assert [r["result"] for r in plugin.notices] == ["first"]
+
+
+@pytest.mark.asyncio
+async def test_stderr_logged_in_order_off_loop(setup, monkeypatch):
+    plugin, panel = setup
+    expected = "日志🌧\n" * 10000
+    plugin.script = "import sys; sys.stdin.read(); sys.stderr.write('日志🌧\\n'*10000)"
+    loop_thread = threading.get_ident()
+    chunks = []
+
+    def diagnostic(fmt, task_id, text):
+        assert threading.get_ident() != loop_thread
+        chunks.append(text)
+
+    monkeypatch.setattr(plugin.log, "warning", diagnostic)
+    await panel.submit("chat:1", "codex", "diagnostics")
+    await finished(panel)
+    assert "".join(chunks) == expected
+    assert "日志" not in panel.state.read_text()
+    assert panel.records[0]["status"] == "completed"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import copy
 import difflib
 import hashlib
@@ -52,6 +53,8 @@ async def _launch(*command, **options):
 
 
 def redact(text: str) -> str:
+    # JSON escapes and POSIX filenames may contain isolated surrogates.
+    text = text.encode("utf-8", "backslashreplace").decode("utf-8")
     text = re.sub(
         r"-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)",
         "[REDACTED KEY]",
@@ -493,7 +496,22 @@ class TaskPanel:
             stderr=asyncio.subprocess.PIPE,
         )
 
-        async def read(stream, parse):
+        async def read_stderr():
+            decoder = codecs.getincrementaldecoder("utf-8")("backslashreplace")
+            while True:
+                chunk = await process.stderr.read(16384)
+                text = decoder.decode(chunk, final=not chunk)
+                if text:
+                    await asyncio.to_thread(
+                        self.plugin.log.warning,
+                        "CC Bridge %s stderr: %s",
+                        record["id"],
+                        text,
+                    )
+                if not chunk:
+                    return
+
+        async def read(stream):
             buffer = b""
             dropping = False
             while True:
@@ -504,7 +522,7 @@ class TaskPanel:
                 while b"\n" in buffer:
                     line, buffer = buffer.split(b"\n", 1)
                     if not dropping and len(line) <= 65536:
-                        self.consume(record, line, parse, sessions, agent)
+                        self.consume(record, line, sessions, agent)
                     else:
                         record["truncated"] = True
                     dropping = False
@@ -513,7 +531,7 @@ class TaskPanel:
                     dropping = True
                     record["truncated"] = True
             if buffer and not dropping:
-                self.consume(record, buffer, parse, sessions, agent)
+                self.consume(record, buffer, sessions, agent)
 
         async def write():
             process.stdin.write(self._prompts[record["id"]].encode())
@@ -525,8 +543,8 @@ class TaskPanel:
                 process.stdin.close()
 
         readers = [
-            asyncio.create_task(read(process.stdout, True)),
-            asyncio.create_task(read(process.stderr, False)),
+            asyncio.create_task(read(process.stdout)),
+            asyncio.create_task(read_stderr()),
             asyncio.create_task(write()),
         ]
         try:
@@ -559,60 +577,54 @@ class TaskPanel:
                 reader.cancel()
             await asyncio.gather(*readers, return_exceptions=True)
 
-    def consume(self, record, line, parse, sessions, agent):
+    def consume(self, record, line, sessions, agent):
         text = line.decode("utf-8", "replace")
-        if parse:
-            try:
-                payload = json.loads(text)
-                if not isinstance(payload, dict):
-                    return
-            except ValueError:
+
+        try:
+            payload = json.loads(text)
+            if not isinstance(payload, dict):
                 return
-            kind = payload.get("type")
-            session_id = (
-                payload.get("thread_id")
-                if kind == "thread.started"
-                else payload.get("session_id")
-            )
-            if isinstance(session_id, str):
-                try:
-                    sessions[agent] = str(uuid.UUID(session_id))
-                except ValueError:
-                    pass
-            if kind in {"error", "turn.failed"} or payload.get("is_error"):
-                record["cli_error"] = True
-                self.plugin.log.error("CC Bridge task %s: %s", record["id"], text)
-            # Only expose assistant text, never raw tool arguments or reasoning.
-            item = payload.get("item", {})
-            text = ""
-            if (
-                isinstance(item, dict)
-                and item.get("type") == "agent_message"
-                and kind == "item.completed"
-            ):
-                text = item.get("text", "")
-                record["result"] = redact(str(text))[: self.plugin.max_output_chars]
-            if kind == "assistant":
-                message = payload.get("message", {})
-                if isinstance(message, dict):
-                    text = "\n".join(
-                        str(c.get("text", ""))
-                        for c in message.get("content", [])
-                        if isinstance(c, dict) and c.get("type") == "text"
-                    )
-            if kind == "result" and isinstance(payload.get("result"), str):
-                text = payload["result"]
-                record["result"] = redact(text)[: self.plugin.max_output_chars]
-        else:
-            if text:
-                self.plugin.log.warning(
-                    "CC Bridge %s stderr: %s", record.get("id", agent), text
-                )
+        except ValueError:
             return
+        kind = payload.get("type")
+        session_id = (
+            payload.get("thread_id")
+            if kind == "thread.started"
+            else payload.get("session_id")
+        )
+        if isinstance(session_id, str):
+            try:
+                sessions[agent] = str(uuid.UUID(session_id))
+            except ValueError:
+                pass
+        if kind in {"error", "turn.failed"} or payload.get("is_error"):
+            record["cli_error"] = True
+            self.plugin.log.error("CC Bridge task %s: %s", record["id"], text)
+        # Only expose assistant text, never raw tool arguments or reasoning.
+        item = payload.get("item", {})
+        text = ""
+        if (
+            isinstance(item, dict)
+            and item.get("type") == "agent_message"
+            and kind == "item.completed"
+        ):
+            text = item.get("text", "")
+            record["result"] = redact(str(text))[: self.plugin.max_output_chars]
+        if kind == "assistant":
+            message = payload.get("message", {})
+            if isinstance(message, dict):
+                text = "\n".join(
+                    str(c.get("text", ""))
+                    for c in message.get("content", [])
+                    if isinstance(c, dict) and c.get("type") == "text"
+                )
+        if kind == "result" and isinstance(payload.get("result"), str):
+            text = payload["result"]
+            record["result"] = redact(text)[: self.plugin.max_output_chars]
         if not text:
             return
         text = redact(str(text)) + "\n"
-        if parse and kind == "result" and record["output"].endswith(text):
+        if kind == "result" and record["output"].endswith(text):
             return
         available = LIMIT - len(record["output"])
         record["output"] += text[:available]
@@ -629,6 +641,13 @@ class TaskPanel:
                 raise LookupError("Task is no longer active")
             if sid in self.stopping or self.closing:
                 raise ValueError("Session is already stopping")
+            # A terminal task may still be computing its diff or publishing its notice.
+            if not any(
+                r["sid"] == sid and r["status"] == "running" for r in self.records
+            ):
+                if self._discard_pending(sid, "Queue cancelled"):
+                    await self.save()
+                return {"status": "cancelled"}
             self.stopping.add(sid)
             worker = self.workers.get(sid)
             if worker:

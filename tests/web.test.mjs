@@ -81,6 +81,55 @@ test('session picker filters tasks and updates the queue action',async()=>{
  } finally {globalThis.setTimeout=timer;}
 });
 
+test('session changes isolate drafts and Enter in the session field cannot submit',async()=>{
+ const get=installPageFixture();
+ const timer=globalThis.setTimeout;
+ globalThis.setTimeout=()=>0;
+ globalThis.fetch=async()=>({ok:true,json:async()=>({tasks:[],sessions:['A','B']})});
+ try {
+  await import('../web/js/app.js?drafts');
+  get('session').value='A'; get('session').oninput();
+  get('prompt').value='draft A';
+  get('sessions').value='B'; get('sessions').onchange();
+  assert.equal(get('prompt').value,'');
+  get('prompt').value='draft B';
+  get('session').value='A'; get('session').oninput();
+  assert.equal(get('prompt').value,'draft A');
+  let prevented=false;
+  get('session').onkeydown({key:'Enter',preventDefault(){prevented=true;}});
+  assert.equal(prevented,true);
+ } finally {globalThis.setTimeout=timer;}
+});
+
+for(const kind of ['evicted','404']){
+ test('clears unavailable detail without disconnecting: '+kind,async()=>{
+  const get=installPageFixture();
+  const timer=globalThis.setTimeout;
+  let poll, removed=false, reads=0;
+  globalThis.setTimeout=fn=>{poll=fn;};
+  const task={id:'one',sid:'A',status:'running',created:1,agent:'codex',instruction:'private',output:'secret',diff:'diff',offset:6};
+  globalThis.fetch=async url=>{
+   if(url.endsWith('/tasks'))return {ok:true,json:async()=>({tasks:removed && kind==='evicted'?[]:[task],sessions:['A']})};
+   reads++;
+   return removed?{ok:false,status:404}:{ok:true,json:async()=>task};
+  };
+  try{
+   await import('../web/js/app.js?removed='+kind);
+   await new Promise(resolve=>setImmediate(resolve));
+   get('history').children[0].onclick();
+   await new Promise(resolve=>setImmediate(resolve));
+   assert.equal(get('output').textContent,'secret');
+   removed=true;
+   await poll(); await poll();
+   assert.equal(reads,kind==='evicted'?1:2);
+   assert.equal(get('detail').hidden,true);
+   assert.equal(get('output').textContent,'');
+   assert.equal(get('diff').textContent,'');
+   assert.equal(get('connection').dataset.state,'online');
+  }finally{globalThis.setTimeout=timer;}
+ });
+}
+
 test('switching sessions ignores stale task details and pending submit responses',async()=>{
  const get=installPageFixture();
  const realTimeout=globalThis.setTimeout;
