@@ -1,68 +1,91 @@
 <div align="center">
 
-# CC 桥接
+# CC Bridge
 
-将 KiraAI 连接到本地 Codex 与 Claude Code 代理。
+将 KiraAI 连接到本地 Codex 和 Claude Code。
 
 [English](README.md) | 简体中文
 
 </div>
 
-`kira-ai-plugin-cc-bridge` 用于调用本机已安装的 Codex 与 Claude Code CLI。两个代理均以非交互模式运行，并在完成后把最终结果作为通知事件回传给 KiraAI。
+CC Bridge 1.1 提供复用宿主鉴权的任务面板，保留 `run_codex(task)` / `run_claude_code(task)` 异步提交与完成通知，不修改 KiraAI，不增加运行时依赖。
 
-## 环境要求
+## 环境与兼容性
 
-- 已启用此内置插件的 KiraAI。
-- 已在本机完成认证的 `codex` CLI，用于执行 Codex 任务。
-- 已在本机完成认证的 `claude` CLI，用于执行 Claude Code 任务。
-- KiraAI 所需的 Python 3.10 或更高版本。
+- Python 3.10+，支持 Windows、Linux 和 macOS。插件不要求安装 Git。
+- KiraAI 需要提供 `register.page`、`register.api`、`PluginPage`、`PageMenu` 和 `ctx.get_plugin_data_dir()`；接口按 KiraAI v3.4.0 源码核对，缺少接口的旧版不支持。
+- 本机已经安装并登录 Codex / Claude Code。Codex 需支持 `exec --json`、`exec resume <UUID>` 和 `thread.started` 事件；Claude Code 需支持 `-p --output-format stream-json --verbose`、`--resume <UUID>`、`--tools` 和 `session_id` 事件。
+- 测试使用模拟 CLI 子进程及命令契约检查，**没有调用真实模型，也没有完成运行中的 KiraAI 浏览器联调**。CLI 版本存在差异，开启写权限前先验证无害任务及其续接。
 
-插件以参数数组调用可执行文件，不会调用 shell，也不会在插件配置中保存 API Key。
+参考 [Codex 非交互文档](https://developers.openai.com/codex/noninteractive) 和 [Claude Code CLI 文档](https://code.claude.com/docs/en/cli-reference)。
 
-## 配置
+## 配置与 1.0 迁移
 
-在 WebUI 的 **插件 → CC Bridge** 中配置以下项目。
+在 **插件 → CC Bridge** 配置：
 
-| 字段 | 是否必填 | 说明 |
-| --- | --- | --- |
-| `allowed_sessions` | 是 | 允许启动本地代理任务的会话，格式为 `<adapter>:<gm/dm>:<session_id>`。`*` 会允许所有会话，仅应在完全可信的环境中使用。 |
-| `workspace_path` | 是 | 两个代理的工作目录。`data/...` 会解析到 KiraAI 数据目录下；也可以填写绝对项目路径。 |
-| `max_turns` | 否 | Claude Code 单次任务允许的最大代理轮次。 |
-| `timeout_seconds` | 否 | 单个任务的最长运行时间。 |
-| `max_output_chars` | 否 | 完成通知中保留的最终结果最大长度。 |
+| 配置 | 说明 |
+| --- | --- |
+| `allowed_sessions` | 可信聊天 ID，格式 `<adapter>:<gm/dm>:<session_id>`；默认空列表拒绝所有会话。`*` 仅用于完全可信环境。WebUI 同样检查白名单。 |
+| `allow_custom_workspace` | 默认开启，允许可信聊天和面板指定目录。关闭后仅使用 KiraAI 当前会话目录。 |
+| `timeout_seconds` | 单任务总时限，不含排队时间；默认 300，最高 3600 秒。 |
+| `max_turns` | Claude Code 工具轮次上限；默认 8，最高 50。 |
+| `max_output_chars` | 完成通知字数上限；默认 12000，最高 50000。 |
 
-Codex 默认使用 `read-only` 沙箱。只有在会话和工作目录均可信时，才应改为 `workspace-write`。Claude Code 默认采用 `plan` 模式，且只预先批准 `Read`、`Glob` 与 `Grep`。若要允许修改文件，请选择 `acceptEdits` 并显式添加实际需要的工具。
+Codex 默认 `read-only`，只接受 `read-only` / `workspace-write`；Claude Code 默认 `plan`，只接受 `plan` / `acceptEdits`。Claude 默认工具与预批准工具均为 `Read,Glob,Grep`；配置的 `allowed_tools` 现在也限制 `--tools`，空列表禁用工具。只为可信会话开放编辑或 Shell 工具。本地 CLI 配置、凭据、hooks、MCP 集成仍由管理员管理，需要可信。
 
-## 使用方式
+**持久化变化：**移除了 ephemeral / no-session-persistence，以支持按明确 UUID 续接。CLI 原生会话记录由 CLI 自行存储和保留，位于插件状态之外，可能包含原始提示和秘密。按聊天、解析后的工作目录、代理和对应 CLI 可执行文件区分对话。修改超时、白名单或其他代理配置不会重置对话。
 
-当用户明确提出代码任务时，由 KiraAI 的主 LLM 调用插件工具。每次工具调用会立即返回任务 ID。代理在后台运行，不会阻塞 KiraAI 的消息处理循环。每个聊天会话同时只能运行一个任务。
+## 工作目录与并发
 
-插件还会向 KiraAI 的主 LLM 注册两个工具：
+工具和面板共用 KiraAI 的目录规则。省略 `workspace` 或留空使用 `data/workspaces/` 下的当前会话目录。`backend` 相对于该目录，`data/projects/demo` 相对于 KiraAI 数据目录，绝对路径直接指定项目。执行时自动创建缺失目录，禁止文件系统根目录。只向可信聊天开放自定义目录，CLI 权限决定可访问的文件范围。
 
-- `run_codex(task)`
-- `run_claude_code(task)`
+同一聊天和目录内按提交顺序运行。不同聊天或不同目录可以并行。不同聊天选择相同目录时可能同时写入文件，请避免冲突。工具示例为 `run_codex(task="检查接口", workspace="backend")`，后续调用请指定同一目录。
 
-工具调用只会提交后台任务。任务完成、失败或超时后，CC Bridge 会向对应会话发送 `publish_notice` 事件。KiraAI 随后会按正常 LLM 消息流程处理该通知，并将结果回复给用户。
+## 使用面板
 
-## 执行方式
+打开 KiraAI 侧栏的 **CC 任务面板**。页面与全部 API 使用宿主默认 JWT / 会话 Cookie 鉴权，没有额外插件口令、URL 凭据或公开流。面板面向**管理员/操作员**，宿主管理员可查看白名单内的所有聊天，并不提供多租户用户隔离授权。
 
-Codex 的等效命令：
+1. 选择或输入白名单内的 KiraAI 会话 ID，并选择代理。使用 `*` 时需要明确输入目标聊天 ID。
+2. 提交指令后，在左侧查看任务历史；选择任务，在右侧查看状态和增量助手输出。
+3. 在同一聊天和目录中追加指令时，当前任务成功后由同一代理执行下一轮。选择历史任务可查看实际目录，输入框无草稿时会带入该任务的代理和目录。CLI 会话失效或缺少 ID 时，勾选**新对话**或传入 `new_session=true` 重新开始。
+4. **主动中断并清空队列**会终止 CLI 进程树并取消该聊天在此目录的待执行指令。失败、超时也会清空队列。取消不回滚已产生的文件修改，请审阅后再明确提交。
 
-```text
-codex exec --json --ephemeral --skip-git-repo-check --sandbox <read-only|workspace-write> <task>
+界面每秒按字符偏移查询输出，偏移单位为 Python Unicode 码点，支持中文和 emoji。增量粒度为 CLI 助手消息事件，不是逐 token；不展示工具参数、推理事件或原始 stderr。CLI 没有输出时仍可能正在运行。没有交互终端、审批弹窗、自动提交或自动回滚。
+
+新增 LLM 原生工具：`coding_task_status()` 仅查询当前聊天；`append_coding_task(agent, instruction, workspace="")` 明确排队/续接；`cancel_coding_task(workspace="")` 仅中断当前聊天在指定目录的任务。原提交工具仍拒绝相同聊天与目录内第二个运行任务，不会悄悄排队。完成、失败、超时及运行中取消的任务向原聊天发送限量通知；执行前取消的排队任务不分别发通知。通知最多等待 5 秒，失败不重放，重启也不补发。
+
+## API 与安全边界
+
+面板显示失败类别和可用的退出码。KiraAI 日志会记录 CLI 诊断、CLI 错误事件及异常详情，可能包含凭据和私有路径。请限制日志访问权限，并在分享前检查内容。
+
+排队时间不计入超时。失败或中断只清空当前聊天在此目录的队列。
+
+前缀 `/api/plugin/kira-ai-plugin-cc-bridge`，全部要求宿主鉴权：
+
+| 方法与路径 | 行为 |
+| --- | --- |
+| `GET /tasks` | 有限历史元数据及允许会话，不含输出。 |
+| `GET /tasks/{id}?offset=0` | 任务详情与输出后缀；`offset` 是下一次查询游标，`start` 是截断到有效范围后的请求游标。未知或不允许的任务返回 404。 |
+| `POST /tasks` | `{"sid":"qq:dm:1","agent":"codex","instruction":"...","workspace":"","queue":false,"new_session":false}` 返回任务 ID、排队状态和实际工作目录。 |
+| `POST /tasks/{id}/cancel` | 停止对应聊天在此目录的运行任务并清空队列，已结束 ID 返回 409。 |
+
+任务历史和 CLI 会话 ID 保存在插件数据目录的 `tasks.sqlite3` 中。每次保存使用一个事务更新有变化的记录。历史达到上限后优先移除最早结束的任务。面板不扫描工作目录中的文件。待执行原始提示仅放内存，不由插件持久化；历史中保存经过脱敏的指令、输出和结果。脱敏无法识别所有秘密，请勿提交凭据；工作区和 CLI 原生会话记录不经过脱敏。输出按纯文本渲染，不执行 HTML。
+
+每条指令最多 16000 字符，同一聊天与目录最多 9 个运行或排队任务，全局最多 32 个。历史保留 100 条，淘汰历史不影响 CLI 续接。输出最多 50000 字符，单个 JSONL 事件超过 8 MiB 时任务明确报错。CLI 原生会话记录由管理员另行管理。
+
+插件关闭或父进程意外退出时，Windows 使用作业对象清理子进程，Linux 和 macOS 使用进程组。脱离进程组的进程可能继续运行。重启时未完成的任务标为 interrupted，不会重放。未保存的输出可能丢失，已写入的文件不会回滚。仅授权可信会话，并检查 CLI 权限和工作目录中的敏感文件。
+
+## 开发验证
+
+没有 npm 依赖或新增运行时依赖。前端使用 HTML/CSS、独立 ES 模块及中英双语文案；测试工具使用国内 Python 源：
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements-dev.txt
+.venv/bin/ruff format --check .
+.venv/bin/ruff check .
+.venv/bin/pytest -q
+node --test tests/web.test.mjs
 ```
 
-Claude Code 的等效命令：
-
-```text
-claude -p --output-format stream-json --verbose --no-session-persistence --max-turns <n> --permission-mode <plan|acceptEdits>
-```
-
-两个命令都会输出 JSON Lines。CC Bridge 解析最终响应，并按 `max_output_chars` 截断。`--ephemeral` 与 `--no-session-persistence` 可避免聊天任务写入本地代理会话历史。
-
-## 安全注意事项
-
-- 仅授权可信会话。已启用的代码代理可以读取工作目录；在写入模式下还可以修改其中的文件。
-- 工作目录应保持尽可能小，不要使用文件系统根目录或包含无关敏感信息的目录。
-- 不要对不可信聊天启用写入权限或支持 Shell 的 Claude 工具。
-- 插件关闭或重载时，会取消未完成的后台任务并终止其子进程。
+前端测试需要 Node.js 18+。如以后增加 npm 依赖，按 KiraAI 仓库规则使用官方源 `https://registry.npmjs.org/`。

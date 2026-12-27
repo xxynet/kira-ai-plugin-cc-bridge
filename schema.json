@@ -8,13 +8,13 @@
       "zh": {"name": "允许的会话", "hint": "允许运行本地代码代理的会话，格式为 <adapter_name>:<gm/dm>:<session_id>；仅在所有聊天都可信时才使用 *。"}
     }
   },
-  "workspace_path": {
-    "name": "Workspace Path",
-    "type": "string",
-    "default": "data/coding_workspace",
-    "hint": "The only directory exposed to the coding agent. Use data/... for a KiraAI data directory, or configure an explicit absolute project path.",
+  "allow_custom_workspace": {
+    "name": "Allow custom workspaces",
+    "type": "switch",
+    "default": true,
+    "hint": "Defaults to the KiraAI chat directory. Allow trusted chats to choose other directories, including absolute paths. Concurrent edits may conflict.",
     "locales": {
-      "zh": {"name": "工作目录", "hint": "代码代理唯一可访问的目录。使用 data/... 指向 KiraAI 数据目录，或明确配置项目的绝对路径。"}
+      "zh": {"name": "允许自定义工作目录", "hint": "默认使用 KiraAI 会话目录。开启后可信会话可指定其他目录，包括绝对路径。并行修改同一文件可能产生冲突。"}
     }
   },
   "max_turns": {
@@ -75,8 +75,8 @@
         "type": "enum",
         "options": ["read-only", "workspace-write"],
         "default": "read-only",
-        "hint": "Filesystem permission for Codex. workspace-write can modify the configured workspace.",
-        "locales": {"zh": {"name": "沙箱", "hint": "Codex 的文件系统权限。workspace-write 可以修改配置的工作目录。"}}
+        "hint": "Filesystem permission for Codex. workspace-write can modify the selected workspace.",
+        "locales": {"zh": {"name": "沙箱", "hint": "Codex 的文件系统权限。workspace-write 可以修改所选工作目录。"}}
       }
     }
   },
