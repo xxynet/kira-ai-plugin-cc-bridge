@@ -758,31 +758,6 @@ print(json.dumps({'type':'result','result':'answer'}))
     assert TaskPanel(plugin, panel.data).records == panel.records
 
 
-def test_merged_task_database_upgrade(setup):
-    plugin, panel = setup
-    with closing(sqlite3.connect(panel.store.path)) as db, db:
-        db.executescript("""
-            DROP TABLE messages;
-            DROP TABLE tasks;
-            CREATE TABLE tasks(seq INTEGER PRIMARY KEY,id,sid,agent,instruction,workspace,
-                requested_workspace,new_session,created,started,ended,status,output,result,truncated);
-            INSERT INTO sessions VALUES('chat:1','test','codex','codex','saved');
-        """)
-        db.execute(
-            "INSERT INTO tasks VALUES(1,'id','chat:1','codex','work','test','',0,1,2,3,'completed',?,'done',0)",
-            ("progress\ndone\n",),
-        )
-    upgraded = TaskPanel(plugin, panel.data)
-    r = upgraded.records[0]
-    assert upgraded.store.resume(upgraded.identity(r)) == "saved"
-    assert [(m["type"], m["content"]) for m in r["messages"]] == [
-        ("assistant", "progress"),
-        ("final", "done"),
-    ]
-    assert not {"output", "result", "offset", "truncated"}.intersection(r)
-    assert TaskPanel(plugin, panel.data).records == upgraded.records
-
-
 @pytest.mark.asyncio
 async def test_incremental_messages_survive_interruption(setup):
     plugin, panel = setup

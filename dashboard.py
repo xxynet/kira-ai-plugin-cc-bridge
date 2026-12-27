@@ -183,15 +183,15 @@ def assistant_text(payload):
     return None
 
 
-def append_message(record, text, *, created=None, clipped=False):
+def append_message(record, text):
     messages = record["messages"]
     messages.append(
         dict(
             seq=messages[-1]["seq"] + 1 if messages else 1,
             type="assistant",
             content=text[:MESSAGE_LIMIT],
-            created=time.time() if created is None else created,
-            clipped=clipped or len(text) > MESSAGE_LIMIT,
+            created=time.time(),
+            clipped=len(text) > MESSAGE_LIMIT,
         )
     )
     size = sum(len(m["content"]) for m in messages)
@@ -222,13 +222,6 @@ class TaskStore:
         self.path = path
         with closing(sqlite3.connect(path)) as db, db:
             db.row_factory = sqlite3.Row
-            db.execute("BEGIN IMMEDIATE")
-            legacy = any(
-                row["name"] == "output"
-                for row in db.execute("PRAGMA table_info(tasks)")
-            )
-            if legacy:
-                db.execute("ALTER TABLE tasks RENAME TO old_tasks")
             db.execute("""CREATE TABLE IF NOT EXISTS tasks (
                 seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL,
                 sid TEXT NOT NULL, agent TEXT NOT NULL, instruction TEXT NOT NULL,
@@ -243,8 +236,6 @@ class TaskStore:
                 created REAL NOT NULL, clipped INTEGER NOT NULL,
                 PRIMARY KEY(task_id,seq)
             )""")
-            if legacy:
-                self._migrate(db)
             db.execute("""CREATE TABLE IF NOT EXISTS sessions (
                 sid TEXT NOT NULL, workspace TEXT NOT NULL, agent TEXT NOT NULL,
                 executable TEXT NOT NULL, session_id TEXT,
@@ -271,29 +262,6 @@ class TaskStore:
                     record["cli_error"] = bool(record["cli_error"])
                 record["new_session"] = bool(record["new_session"])
                 self.records.append(record)
-
-    @classmethod
-    def _migrate(cls, db):
-        # The previous flat transcript did not preserve message boundaries.
-        for row in db.execute("SELECT * FROM old_tasks ORDER BY seq"):
-            r = dict(row, messages=[])
-            output = r.pop("output").removesuffix("\n")
-            result = r.pop("result")
-            if r["status"] == "completed" and result:
-                if output == result or output.endswith("\n" + result):
-                    output = output[: -len(result)].removesuffix("\n")
-            else:
-                r["reason"] = result or None
-                result = ""
-            if output:
-                append_message(
-                    r, output, created=r["created"], clipped=bool(r["truncated"])
-                )
-            if result:
-                append_message(r, result, created=r["ended"] or r["created"])
-                r["messages"][-1]["type"] = "final"
-            cls._write_tasks(db, [r])
-        db.execute("DROP TABLE old_tasks")
 
     def resume(self, identity):
         with closing(sqlite3.connect(self.path)) as db:
@@ -388,7 +356,7 @@ class TaskPanel:
         self.data = data.resolve()
         self.data.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.data.chmod(0o700)
-        self.store = TaskStore(self.data / "tasks.sqlite3")
+        self.store = TaskStore(self.data / "bridge.sqlite3")
         self.records = self.store.records
         self.workers: dict[tuple[str, str], asyncio.Task] = {}
         self.stopping = set()
