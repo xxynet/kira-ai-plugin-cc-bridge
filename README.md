@@ -73,7 +73,7 @@ CC Bridge stores task history and CLI session IDs in `tasks.sqlite3` under the p
 
 Up to 16000 instruction characters, nine running or queued tasks per chat and directory, 32 globally and 100 history records. CLI sessions are independent of history eviction. Output is limited to 50000 characters. A JSONL event larger than 8 MiB fails the task explicitly. Native CLI transcripts are managed separately.
 
-On shutdown or parent exit, Windows uses a Job Object to stop child processes. Linux and macOS use process groups, which detached processes can escape. Restart marks unfinished tasks interrupted without replay. Unsaved output may be lost and edits remain on disk. Only allow trusted chats and review CLI permissions and sensitive files in the workspace.
+On cancellation, timeout or plugin shutdown, Windows uses `taskkill /T /F`. Linux and macOS send SIGTERM to the process group and escalate to SIGKILL after two seconds. Detached processes, descendants of an already exited Windows CLI or processes left by a host crash may survive. Restart marks unfinished tasks interrupted without replay. Unsaved output may be lost and edits remain on disk. Only allow trusted chats and review CLI permissions and sensitive files in the workspace.
 
 ## Development and checks
 

@@ -10,10 +10,10 @@ import re
 import shutil
 import signal
 import sqlite3
-import sys
+import subprocess
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 
 LIMIT = 50000
@@ -29,30 +29,113 @@ class TaskError(Exception):
         self.exit_code = exit_code
 
 
-def _kill_group(process):
+class _CLIStreams(asyncio.subprocess.SubprocessStreamProtocol):
+    """Watch the CLI exit independently of pipes inherited by descendants."""
+
+    def __init__(self):
+        super().__init__(limit=65536, loop=asyncio.get_running_loop())
+        self.exited = asyncio.Event()
+
+    def process_exited(self):
+        super().process_exited()
+        self.exited.set()
+
+
+async def _stop_cli(transport, streams, log):
+    pid = transport.get_pid()
     try:
         if os.name == "nt":
-            if process.returncode is None:
-                process.kill()  # Closing the guard also closes its Windows job.
+            if transport.get_returncode() is not None:
+                return
+            taskkill = Path(os.environ["SystemRoot"]) / "System32" / "taskkill.exe"
+            try:
+                await asyncio.to_thread(
+                    subprocess.run,
+                    [str(taskkill), "/PID", str(pid), "/T", "/F"],
+                    capture_output=True,
+                    check=True,
+                    timeout=3,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                if transport.get_returncode() is None:
+                    log.exception(
+                        "CC Bridge taskkill failed: %s", getattr(exc, "stderr", None)
+                    )
+                    transport.kill()
         else:
-            os.killpg(process.pid, signal.SIGKILL)
+            os.killpg(pid, signal.SIGTERM)
+            deadline = asyncio.get_running_loop().time() + 2
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(streams.exited.wait(), 2)
+            # The leader can exit before other members of the process group.
+            os.killpg(pid, 0)
+            await asyncio.sleep(max(0, deadline - asyncio.get_running_loop().time()))
+            os.killpg(pid, signal.SIGKILL)
+        if transport.get_returncode() is None:
+            await asyncio.wait_for(streams.exited.wait(), 1)
     except ProcessLookupError:
         pass
+    except asyncio.TimeoutError:
+        log.warning("CC Bridge CLI %s did not exit after termination", pid)
+    finally:
+        transport.close()
 
 
-async def _launch(*command, **options):
+async def _run_cli(command, root, prompt, stdout, stderr, log):
+    loop = asyncio.get_running_loop()
     launch = asyncio.create_task(
-        asyncio.create_subprocess_exec(
-            *command, start_new_session=os.name == "posix", **options
+        loop.subprocess_exec(
+            _CLIStreams,
+            *command,
+            cwd=root,
+            start_new_session=os.name == "posix",
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
         )
     )
     try:
-        return await asyncio.shield(launch)
+        transport, streams = await asyncio.shield(launch)
     except asyncio.CancelledError:
-        process = await launch
-        _kill_group(process)
-        await process.communicate()
+        # The OS may still be creating the process when cancellation arrives.
+        transport, streams = await launch
+        await _stop_cli(transport, streams, log)
         raise
+
+    async def write():
+        try:
+            streams.stdin.write(prompt.encode())
+            await streams.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            streams.stdin.close()
+
+    async def wait_for_exit():
+        await streams.exited.wait()
+        # Allow buffered output to drain, then release inherited pipes.
+        _, pending = await asyncio.wait(tasks, timeout=1)
+        if pending:
+            transport.close()
+
+    tasks = [
+        asyncio.create_task(stdout(streams.stdout)),
+        asyncio.create_task(stderr(streams.stderr)),
+        asyncio.create_task(write()),
+    ]
+    watcher = asyncio.create_task(wait_for_exit())
+    try:
+        await asyncio.gather(*tasks, watcher)
+        return transport.get_returncode()
+    finally:
+        for task in (*tasks, watcher):
+            task.cancel()
+        await asyncio.gather(*tasks, watcher, return_exceptions=True)
+        cleanup = asyncio.create_task(_stop_cli(transport, streams, log))
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            await cleanup
+            raise
 
 
 def redact(text: str) -> str:
@@ -381,26 +464,11 @@ class TaskPanel:
             if not executable:
                 raise FileNotFoundError(command[0])
             command[0] = os.path.abspath(executable)
-        command = [
-            sys.executable,
-            "-I",
-            str(Path(__file__).with_name("process_guard.py")),
-            str(os.getpid()),
-            *command,
-        ]
-        process = await _launch(
-            *command,
-            cwd=root,
-            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
 
-        async def read_stderr():
+        async def read_stderr(stream):
             decoder = codecs.getincrementaldecoder("utf-8")("backslashreplace")
             while True:
-                chunk = await process.stderr.read(16384)
+                chunk = await stream.read(16384)
                 text = decoder.decode(chunk, final=not chunk)
                 if text:
                     await asyncio.to_thread(
@@ -426,60 +494,29 @@ class TaskPanel:
             if buffer:
                 self.consume(record, buffer, sessions, agent)
 
-        async def wait_for_exit():
-            # asyncio wait() can wait for pipes held by descendants after CLI exit.
-            while process.returncode is None:
-                try:
-                    await asyncio.wait_for(process.wait(), 0.2)
-                except asyncio.TimeoutError:
-                    continue
-            if os.name == "posix":
-                _kill_group(process)
-
-        async def write():
-            process.stdin.write(self._prompts[record["id"]].encode())
-            try:
-                await process.stdin.drain()
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            finally:
-                process.stdin.close()
-
-        watcher = asyncio.create_task(wait_for_exit())
-        readers = [
-            asyncio.create_task(read(process.stdout)),
-            asyncio.create_task(read_stderr()),
-            asyncio.create_task(write()),
-            watcher,
-        ]
-        try:
-            await asyncio.gather(*readers)
-            if process.returncode or record.get("cli_error"):
-                record["failure"] = "cliFailed"
-                record["exit_code"] = process.returncode
-                reason = (
-                    f"exit {process.returncode}"
-                    if process.returncode
-                    else "error event"
-                )
-                record["result"] = f"{agent} failed ({reason}). Check KiraAI logs."
-                self.plugin.log.error(
-                    "CC Bridge task %s: %s", record["id"], record["result"]
-                )
-                return "failed", None
-            if not record["result"]:
-                record["result"] = (
-                    record["output"][-self.plugin.max_output_chars :]
-                    or "CLI ended without text output"
-                )
-            return "completed", sessions[agent]
-        finally:
-            if not watcher.done() or watcher.cancelled():
-                _kill_group(process)
-            for reader in readers:
-                reader.cancel()
-            await asyncio.gather(*readers, return_exceptions=True)
-            await process.communicate()
+        exit_code = await _run_cli(
+            command,
+            root,
+            self._prompts[record["id"]],
+            read,
+            read_stderr,
+            self.plugin.log,
+        )
+        if exit_code or record.get("cli_error"):
+            record["failure"] = "cliFailed"
+            record["exit_code"] = exit_code
+            reason = f"exit {exit_code}" if exit_code else "error event"
+            record["result"] = f"{agent} failed ({reason}). Check KiraAI logs."
+            self.plugin.log.error(
+                "CC Bridge task %s: %s", record["id"], record["result"]
+            )
+            return "failed", None
+        if not record["result"]:
+            record["result"] = (
+                record["output"][-self.plugin.max_output_chars :]
+                or "CLI ended without text output"
+            )
+        return "completed", sessions[agent]
 
     def consume(self, record, line, sessions, agent):
         text = line.decode("utf-8", "replace")

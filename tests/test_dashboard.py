@@ -119,15 +119,52 @@ async def test_allowlist_and_input_limits(setup):
 
 
 @pytest.mark.asyncio
-async def test_cancel_before_worker_starts(setup):
-    _, panel = setup
+async def test_cancel_before_worker_starts(setup, monkeypatch):
+    plugin, panel = setup
+    ready = asyncio.Event()
+    run = panel.run
+
+    async def delayed_run(key):
+        await ready.wait()
+        await run(key)
+
+    monkeypatch.setattr(panel, "run", delayed_run)
     await panel.submit("chat:1", "codex", "one")
     await panel.submit("chat:1", "codex", "two", queue=True)
     await panel.cancel("chat:1")
     assert all(r["status"] == "cancelled" for r in panel.records)
     assert not panel._prompts
+    ready.set()
     await finished(panel)
-    assert not panel.workers
+    assert not panel.workers and not plugin.commands
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_launch(setup, monkeypatch):
+    plugin, panel = setup
+    plugin.script = "import time; time.sleep(10)"
+    loop = asyncio.get_running_loop()
+    launch = loop.subprocess_exec
+    started = asyncio.Event()
+    release = asyncio.Event()
+    transports = []
+
+    async def delayed_launch(*args, **kwargs):
+        transport, protocol = await launch(*args, **kwargs)
+        transports.append(transport)
+        started.set()
+        await release.wait()
+        return transport, protocol
+
+    monkeypatch.setattr(loop, "subprocess_exec", delayed_launch)
+    await panel.submit("chat:1", "codex", "one")
+    await asyncio.wait_for(started.wait(), 3)
+    cancel = asyncio.create_task(panel.cancel("chat:1", panel.records[0]["id"]))
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.wait_for(cancel, 6)
+    assert transports[0].get_returncode() is not None
+    assert panel.records[0]["status"] == "cancelled"
 
 
 @pytest.mark.asyncio
@@ -209,36 +246,25 @@ async def test_failure_and_close_stop_queue(setup):
         await panel.submit("chat:1", "codex", "closed")
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signal escalation")
 @pytest.mark.asyncio
-async def test_guard_kills_group_when_parent_dies(tmp_path):
-    guard = Path(__file__).parents[1] / "process_guard.py"
-    pidfile = tmp_path / "agent.pid"
-    child_code = f"import os,time; from pathlib import Path; Path({str(pidfile)!r}).write_text(str(os.getpid())); time.sleep(30)"
-    launcher = "import subprocess,sys,os,time; subprocess.Popen([sys.executable,sys.argv[1],str(os.getpid()),sys.executable,'-c',sys.argv[2]],start_new_session=os.name=='posix'); time.sleep(30)"
-    parent = await asyncio.create_subprocess_exec(
-        sys.executable, "-c", launcher, str(guard), child_code
-    )
-    try:
-        for _ in range(200):
-            if pidfile.exists():
-                break
-            await asyncio.sleep(0.01)
-        child = int(pidfile.read_text())
-        parent.kill()
-        await parent.wait()
-        if os.name == "nt":
-            assert_windows_exit(child)
-            return
-        proc = Path(f"/proc/{child}/stat")
-        for _ in range(200):
-            if not proc.exists() or proc.read_text().split()[2] == "Z":
-                break
-            await asyncio.sleep(0.01)
-        assert not proc.exists() or proc.read_text().split()[2] == "Z"
-    finally:
-        if parent.returncode is None:
-            parent.kill()
-            await parent.wait()
+async def test_cancel_escalates_when_cli_ignores_term(setup):
+    plugin, panel = setup
+    plugin.timeout_seconds = 10
+    plugin.script = """import signal,time
+from pathlib import Path
+signal.signal(signal.SIGTERM, lambda *_: Path("term").touch())
+Path("ready").touch()
+time.sleep(10)
+"""
+    await panel.submit("chat:1", "codex", "one")
+    for _ in range(200):
+        if (plugin.root / "ready").exists():
+            break
+        await asyncio.sleep(0.01)
+    await asyncio.wait_for(panel.cancel("chat:1"), 5)
+    assert (plugin.root / "term").exists()
+    assert panel.records[0]["status"] == "cancelled"
 
 
 @pytest.mark.asyncio
@@ -393,11 +419,15 @@ async def test_project_resume_and_reset(setup):
 
 
 @pytest.mark.asyncio
-async def test_large_result_and_inherited_pipes(setup):
+@pytest.mark.parametrize("detached", [False, True] if os.name == "posix" else [False])
+async def test_large_result_and_inherited_pipes(setup, detached):
     plugin, panel = setup
-    plugin.script = """import json,sys,subprocess
+    # Allow the POSIX group to finish its two-second termination grace period.
+    if os.name == "posix" and not detached:
+        plugin.timeout_seconds = 5
+    plugin.script = f"""import json,sys,subprocess
 sys.stdin.read()
-subprocess.Popen([sys.executable,'-c','import time;time.sleep(15)'])
+subprocess.Popen([sys.executable,'-c','import time;time.sleep({plugin.timeout_seconds + 1})'],start_new_session={detached})
 print(json.dumps(dict(type='result',result='中'*30000),ensure_ascii=False))
 """
     await panel.submit("chat:1", "codex", "large")
