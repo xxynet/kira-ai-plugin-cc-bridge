@@ -63,7 +63,9 @@ print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':
         return [sys.executable, "-c", self.script]
 
     async def _panel_notice(self, record):
-        self.notices.append(record.copy())
+        self.notices.append(
+            dict(record, result=module.task_result(record, self.max_output_chars))
+        )
 
 
 @pytest.fixture
@@ -217,7 +219,7 @@ async def test_restart_marks_pending_and_never_replays(setup):
 
 def test_redaction_limits(setup):
     _, panel = setup
-    r = dict(output="", result="", offset=0, truncated=False)
+    r = dict(messages=[])
     payload = {
         "type": "item.completed",
         "item": {
@@ -226,8 +228,9 @@ def test_redaction_limits(setup):
         },
     }
     panel.consume(r, json.dumps(payload).encode(), {}, "codex")
-    assert "secret" not in r["output"] and "ghp_abcdef" not in r["output"]
-    assert len(r["output"]) == 50000 and r["truncated"]
+    message = r["messages"][0]
+    assert "secret" not in message["content"] and "ghp_abcdef" not in message["content"]
+    assert len(message["content"]) == 50000 and message["clipped"]
     assert "private" not in redact(
         "-----BEGIN PRIVATE KEY-----private-----END PRIVATE KEY-----"
     )
@@ -294,11 +297,11 @@ async def test_live_output_and_missing_id_fail_closed(setup):
     plugin.script = "import json,time,sys; sys.stdin.read(); print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'你好🌧'}}),flush=True); time.sleep(.25)"
     await panel.submit("chat:1", "codex", "first")
     for _ in range(100):
-        if panel.records[0]["output"]:
+        if panel.records[0]["messages"]:
             break
         await asyncio.sleep(0.01)
     assert panel.records[0]["status"] == "running"
-    assert panel.records[0]["output"] == "你好🌧\n"
+    assert panel.records[0]["messages"][0]["content"] == "你好🌧"
     await finished(panel)
     await panel.submit("chat:1", "codex", "follow up")
     await finished(panel)
@@ -318,7 +321,7 @@ def test_claude_events_are_sanitized(setup):
     _, panel = setup
     session = str(uuid.uuid4())
     sessions = {}
-    record = {"output": "", "result": "", "offset": 0, "truncated": False}
+    record = {"messages": []}
     events = [
         {"type": "system", "session_id": session},
         {
@@ -336,8 +339,8 @@ def test_claude_events_are_sanitized(setup):
     for event in events:
         panel.consume(record, json.dumps(event).encode(), sessions, "claude")
     assert sessions == {"claude": session}
-    assert "private" not in record["output"] and "hidden" not in record["output"]
-    assert record["output"].count("[REDACTED]") == 1
+    assert len(record["messages"]) == 1
+    assert record["messages"][0]["content"] == "token=[REDACTED]"
 
 
 @pytest.mark.asyncio
@@ -433,8 +436,9 @@ print(json.dumps(dict(type='result',result='中'*30000),ensure_ascii=False))
     await panel.submit("chat:1", "codex", "large")
     await finished(panel)
     assert panel.records[0]["status"] == "completed"
-    assert panel.records[0]["result"] == "中" * 1000
-    assert panel.records[0]["output"] == "中" * 30000 + "\n"
+    assert panel.records[0]["messages"][0]["content"] == "中" * 30000
+    assert len(plugin.notices[0]["result"]) == 1000
+    assert plugin.notices[0]["result"].endswith("[truncated]")
 
 
 @pytest.mark.asyncio
@@ -462,7 +466,7 @@ async def test_new_submission_during_failed_notice_survives(setup, monkeypatch):
         release.set()
     await finished(panel)
     assert [r["status"] for r in panel.records] == ["failed", "cancelled", "completed"]
-    assert panel.records[-1]["result"] == "fresh"
+    assert panel.records[-1]["messages"][-1]["content"] == "fresh"
     assert not panel._prompts
 
 
@@ -483,7 +487,7 @@ async def test_sqlite_only_updates_changed_rows(setup):
     reloaded = TaskPanel(plugin, panel.data)
     assert reloaded.records == panel.records
     assert reloaded.store.resume(panel.identity(panel.records[0]))
-    assert [r["result"] for r in reloaded.records] == ["first", "next"]
+    assert [r["messages"][-1]["content"] for r in reloaded.records] == ["first", "next"]
 
 
 @pytest.mark.asyncio
@@ -491,7 +495,7 @@ async def test_sqlite_transaction_rollback_and_retry(setup):
     plugin, panel = setup
     await panel.submit("chat:1", "codex", "first")
     await finished(panel)
-    panel.records[0]["result"] = "updated"
+    panel.records[0]["reason"] = "updated"
     identity = panel.identity(panel.records[0])
     replacement = str(uuid.uuid4())
     with closing(sqlite3.connect(panel.store.path)) as db:
@@ -499,7 +503,7 @@ async def test_sqlite_transaction_rollback_and_retry(setup):
                       BEGIN SELECT RAISE(ABORT, 'blocked'); END""")
         with pytest.raises(sqlite3.IntegrityError, match="blocked"):
             await panel.save(panel.records[0], session=(*identity, replacement))
-        assert db.execute("SELECT result FROM tasks").fetchone() == ("first",)
+        assert db.execute("SELECT reason FROM tasks").fetchone() == (None,)
         db.execute("DROP TRIGGER reject_session")
     await panel.save(panel.records[0], session=(*identity, replacement))
     reloaded = TaskPanel(plugin, panel.data)
@@ -517,9 +521,12 @@ async def test_history_eviction_persists_in_order(setup):
     await panel.submit("chat:2", "codex", "newest")
     await finished(panel)
     reloaded = TaskPanel(plugin, panel.data)
+    with closing(sqlite3.connect(panel.store.path)) as db:
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert db.execute("SELECT count(*) FROM messages").fetchone() == (100,)
     assert len(reloaded.records) == 100
     assert reloaded.records[0]["id"] == "0"
-    assert reloaded.records[-1]["result"] == "newest"
+    assert reloaded.records[-1]["messages"][0]["content"] == "newest"
     assert reloaded.records == panel.records
 
 
@@ -549,7 +556,7 @@ async def test_cancelled_write_finishes_before_next_transaction(setup, monkeypat
 
     def slow_write(records, session, removed):
         assert threading.current_thread() is not threading.main_thread()
-        writes.append(records[0]["result"])
+        writes.append(records[0].get("reason"))
         loop.call_soon_threadsafe(started.set)
         assert release.wait(3)
         return write(records, session, removed)
@@ -561,14 +568,14 @@ async def test_cancelled_write_finishes_before_next_transaction(setup, monkeypat
     first = asyncio.create_task(panel.save(record))
     await asyncio.wait_for(started.wait(), 2)
     first.cancel()
-    record["result"] = "second"
+    record["reason"] = "second"
     second = asyncio.create_task(panel.save(record))
     await asyncio.sleep(0)
     release.set()
     with pytest.raises(asyncio.CancelledError):
         await first
     await second
-    assert writes == ["first", "second"]
+    assert writes == [None, "second"]
     assert TaskPanel(panel.plugin, panel.data).records == panel.records
 
 
@@ -612,7 +619,7 @@ print(json.dumps({'type':'result','result':'ok\ud800🌧'}))
     await panel.submit("chat:1", "claude", "first")
     await finished(panel)
     first = panel.records[0]
-    assert first["result"] == "ok\\ud800🌧"
+    assert first["messages"][-1]["content"] == "ok\\ud800🌧"
     await panel.submit("chat:2", "codex", "next")
     await finished(panel)
     assert all(r["status"] == "completed" for r in panel.records)
@@ -727,3 +734,79 @@ print("x"*(8*1024*1024+1))
     await finished(panel)
     assert panel.records[0]["failure"] == "eventTooLarge"
     assert panel.records[0]["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_message_window_keeps_final_without_rewriting_prior_text(
+    setup, monkeypatch
+):
+    plugin, panel = setup
+    monkeypatch.setattr(module, "HISTORY_LIMIT", 12)
+    plugin.script = """import json
+for text in ['first','second','answer']:
+    print(json.dumps({'type':'assistant','message':{'content':[{'type':'text','text':text}]}}))
+print(json.dumps({'type':'result','result':'answer'}))
+"""
+    await panel.submit("chat:1", "claude", "test")
+    await finished(panel)
+    record = panel.records[0]
+    assert [(m["seq"], m["type"], m["content"]) for m in record["messages"]] == [
+        (2, "assistant", "second"),
+        (3, "final", "answer"),
+    ]
+    assert plugin.notices[0]["result"] == "answer"
+    assert TaskPanel(plugin, panel.data).records == panel.records
+
+
+def test_merged_task_database_upgrade(setup):
+    plugin, panel = setup
+    with closing(sqlite3.connect(panel.store.path)) as db, db:
+        db.executescript("""
+            DROP TABLE messages;
+            DROP TABLE tasks;
+            CREATE TABLE tasks(seq INTEGER PRIMARY KEY,id,sid,agent,instruction,workspace,
+                requested_workspace,new_session,created,started,ended,status,output,result,truncated);
+            INSERT INTO sessions VALUES('chat:1','test','codex','codex','saved');
+        """)
+        db.execute(
+            "INSERT INTO tasks VALUES(1,'id','chat:1','codex','work','test','',0,1,2,3,'completed',?,'done',0)",
+            ("progress\ndone\n",),
+        )
+    upgraded = TaskPanel(plugin, panel.data)
+    r = upgraded.records[0]
+    assert upgraded.store.resume(upgraded.identity(r)) == "saved"
+    assert [(m["type"], m["content"]) for m in r["messages"]] == [
+        ("assistant", "progress"),
+        ("final", "done"),
+    ]
+    assert not {"output", "result", "offset", "truncated"}.intersection(r)
+    assert TaskPanel(plugin, panel.data).records == upgraded.records
+
+
+@pytest.mark.asyncio
+async def test_incremental_messages_survive_interruption(setup):
+    plugin, panel = setup
+    await panel.submit("chat:1", "codex", "first")
+    await finished(panel)
+    record = panel.records[0]
+    record["status"] = "running"
+    record["messages"] = []
+    record["id"] = "in-progress"
+    await panel.save(record)
+    module.append_message(record, "visible")
+    await panel.save(record, incremental=True)
+    with closing(sqlite3.connect(panel.store.path)) as db, db:
+        db.executescript("""
+            CREATE TRIGGER immutable BEFORE UPDATE OF content ON messages
+            BEGIN SELECT RAISE(ABORT,'message overwritten'); END;
+            CREATE TRIGGER unchanged BEFORE UPDATE ON tasks
+            BEGIN SELECT RAISE(ABORT,'task rewritten'); END;
+        """)
+    module.append_message(record, "next")
+    await panel.save(record, incremental=True)
+    with closing(sqlite3.connect(panel.store.path)) as db, db:
+        db.execute("DROP TRIGGER unchanged")
+    recovered = TaskPanel(plugin, panel.data).records[-1]
+    assert recovered["status"] == "interrupted"
+    assert recovered["messages"] == record["messages"]
+    assert module.task_result(recovered, 1000) == ""

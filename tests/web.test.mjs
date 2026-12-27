@@ -106,17 +106,20 @@ test('stream applies deltas, resubscribes on reconnect and clears evicted detail
   assert.equal(reconnect,undefined);
   get('history').children[0].onclick();
   assert.deepEqual(get.socket.sent,['one']);
-  get.socket.push({detail:{...task,instruction:'full',reset:true,output:'你好'}});
-  get.socket.push({detail:{id:'one',status:'running',output:'🌧'}});
-  assert.equal(get('output').textContent,'你好🌧');
+  get.socket.push({detail:{...task,instruction:'full',reset:true,first_seq:1,messages:[{seq:1,content:'你好'}]}});
+  get.socket.push({detail:{id:'one',status:'running',first_seq:1,messages:[{seq:2,content:'🌧'}]}});
+  assert.equal(get('output').textContent,'你好\n🌧');
   assert.equal(get('instruction').textContent,'full');
+  get.socket.push({detail:{id:'one',status:'completed',first_seq:2,final_seq:2,messages:[]}});
+  assert.equal(get('output').textContent,'🌧');
+  assert.equal(get('truncated').hidden,false);
   get.socket.onclose();
   assert.equal(get('connection').dataset.state,'offline');
   reconnect();
   get.snapshot([task]);
   assert.deepEqual(get.socket.sent,['one']);
-  get.socket.push({detail:{...task,reset:true,output:'你好🌧!'}});
-  assert.equal(get('output').textContent,'你好🌧!');
+  get.socket.push({detail:{...task,reset:true,first_seq:2,messages:[{seq:2,content:'🌧!'}]}});
+  assert.equal(get('output').textContent,'🌧!');
   get.socket.push({tasks:[{...task,status:'completed'}],removed:[]});
   assert.equal(get('submit-label').textContent,messages.en.submit);
   get.socket.push({tasks:[],removed:['one']});
@@ -141,7 +144,7 @@ test('switching sessions ignores stale task details and pending submit responses
   get('history').children[0].onclick(); await tick();
   assert.deepEqual(get.socket.sent,[task.id]);
   get('session').value='chat:2';get('session').oninput();
-  get.socket.push({detail:{...task,reset:true,output:'old session output'}});
+  get.socket.push({detail:{...task,reset:true,messages:[{seq:1,content:'old session output'}]}});
   assert.equal(get('output').textContent,'');
   get('session').value='chat:1';get('session').oninput();
   get('agent').value='codex';get('prompt').value='pending instruction';
@@ -161,7 +164,7 @@ test('embedded interrupt dialog only cancels the confirmed task',async()=>{
  const realTimeout=globalThis.setTimeout;
  globalThis.setTimeout=()=>0;
  const requests=[];
- const task={id:'first',sid:'chat:1',agent:'codex',status:'running',instruction:'go',created:1,offset:0,output:''};
+ const task={id:'first',sid:'chat:1',agent:'codex',status:'running',instruction:'go',created:1,first_seq:1,messages:[]};
  globalThis.fetch=async(url,options)=>{
   if(options.method==='POST') requests.push(url);
   return {ok:true,json:async()=>url.endsWith('/tasks') ? {sessions:[task.sid],tasks:[task]} : task};
@@ -189,7 +192,7 @@ test('history restores project and agent, submit starts a fresh conversation onc
  const get=installPageFixture();
  const timer=globalThis.setTimeout;
  globalThis.setTimeout=()=>0;
- const task={id:'a',sid:'qq:dm:1',agent:'claude',status:'running',instruction:'work',created:1,offset:0,output:'',workspace:'/project/api',requested_workspace:'api'};
+ const task={id:'a',sid:'qq:dm:1',agent:'claude',status:'running',instruction:'work',created:1,first_seq:1,messages:[],workspace:'/project/api',requested_workspace:'api'};
  let payload;
  globalThis.fetch=async(url,options)=>{
   if(options.method==='POST')payload=JSON.parse(options.body);

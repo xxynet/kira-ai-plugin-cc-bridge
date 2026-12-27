@@ -24,6 +24,18 @@ def summary(record):
     }
 
 
+def message_delta(record, after):
+    messages = record["messages"]
+    first = messages[0]["seq"] if messages else 1
+    return {
+        "first_seq": first,
+        "final_seq": messages[-1]["seq"]
+        if messages and messages[-1]["type"] == "final"
+        else None,
+        "messages": messages[max(0, after - first + 1) :],
+    }
+
+
 async def stream_tasks(ws, plugin):
     from webui.utils import verify_session_token
 
@@ -120,18 +132,18 @@ async def stream_tasks(ws, plugin):
                 elif (
                     first
                     or any(task["id"] == selected for task in message.get("tasks", []))
-                    or cursor != r["offset"]
-                    or r["truncated"]
+                    or (r["messages"] and cursor < r["messages"][-1]["seq"])
                 ):
                     detail = {
                         key: r[key]
-                        for key in ("id", "status", "failure", "exit_code", "truncated")
+                        for key in ("id", "status", "failure", "exit_code")
                         if key in r
                     }
                     if first:
                         detail.update(summary(r), instruction=r["instruction"])
-                    detail.update(output=r["output"][cursor:], reset=first)
-                    cursor = r["offset"]
+                    detail.update(message_delta(r, cursor), reset=first)
+                    if detail["messages"]:
+                        cursor = detail["messages"][-1]["seq"]
                     message["detail"] = detail
             if message:
                 await asyncio.wait_for(ws.send_json(message), 10)

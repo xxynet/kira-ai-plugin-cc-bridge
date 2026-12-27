@@ -42,9 +42,9 @@
     "type": "integer",
     "default": 12000,
     "min": 1000,
-    "hint": "Maximum number of final-response characters returned to the chat.",
+    "hint": "Maximum characters per result in completion notices and status queries.",
     "locales": {
-      "zh": {"name": "最大输出字符数", "hint": "回传到聊天的最终结果最大字符数。"}
+      "zh": {"name": "最大输出字符数", "hint": "完成通知和状态查询中每条结果的最大字符数。"}
     }
   },
   "codex": {

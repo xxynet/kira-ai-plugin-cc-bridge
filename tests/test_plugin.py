@@ -131,9 +131,10 @@ async def test_api_incremental_output_whitelist_and_tool_scope(plugin_module):
                 sid="chat:1",
                 agent="codex",
                 status="completed",
-                output="你好🌧abc",
-                offset=6,
-                result="done",
+                messages=[
+                    dict(seq=1, type="assistant", content="你好🌧abc", clipped=False),
+                    dict(seq=2, type="final", content="done", clipped=False),
+                ],
                 instruction="x",
             ),
             dict(
@@ -141,15 +142,16 @@ async def test_api_incremental_output_whitelist_and_tool_scope(plugin_module):
                 sid="chat:2",
                 agent="codex",
                 status="completed",
-                output="hidden",
-                result="hidden",
+                messages=[dict(seq=1, type="final", content="hidden", clipped=False)],
             ),
         ],
     )
     listed = await plugin.task_list()
     assert [r["id"] for r in listed["tasks"]] == ["one"]
-    assert "output" not in listed["tasks"][0]
-    assert (await plugin.task_detail("one", 3))["output"] == "abc"
+    assert "messages" not in listed["tasks"][0]
+    assert (await plugin.task_detail("one", 1))["messages"] == plugin.panel.records[0][
+        "messages"
+    ][1:]
     with pytest.raises(HTTPException) as error:
         await plugin.task_detail("two")
     assert error.value.status_code == 404
@@ -213,10 +215,9 @@ async def test_websocket_stream(plugin_module, tmp_path, monkeypatch):
         requested_workspace="",
         new_session=False,
         instruction="x" * 1000,
-        output="你好",
-        offset=2,
-        result="private",
-        truncated=False,
+        messages=[
+            dict(seq=1, type="assistant", content="你好", created=1, clipped=False)
+        ],
     )
     panel.records.extend([record, dict(record, id="other", sid="qq:dm:2")])
 
@@ -267,20 +268,31 @@ async def test_websocket_stream(plugin_module, tmp_path, monkeypatch):
     initial = await ws.read()
     assert initial["snapshot"] and len(initial["tasks"]) == 1
     assert initial["tasks"][0]["instruction"] == "x" * 160
-    assert "private" not in str(initial) and "output" not in str(initial)
+    assert "你好" not in str(initial) and "messages" not in str(initial)
     ws.incoming.put_nowait("other")
     assert await ws.read() == {"missing": "other"}
     ws.incoming.put_nowait("abc")
     first = (await ws.read())["detail"]
-    assert first["output"] == "你好" and first["instruction"] == record["instruction"]
-    record.update(output="你好🌧", offset=3)
+    assert (
+        first["messages"][0]["content"] == "你好"
+        and first["instruction"] == record["instruction"]
+    )
+    record["messages"].append(
+        dict(seq=2, type="assistant", content="🌧", created=2, clipped=False)
+    )
     panel.notify("abc")
     delta = await ws.read()
-    assert list(delta) == ["detail"] and delta["detail"]["output"] == "🌧"
+    assert (
+        list(delta) == ["detail"]
+        and delta["detail"]["messages"] == record["messages"][1:]
+    )
     assert "instruction" not in delta["detail"] and "result" not in delta["detail"]
     record["status"] = "completed"
+    record["messages"][-1]["type"] = "final"
     await panel.save(record)
-    assert (await ws.read())["tasks"][0]["status"] == "completed"
+    end = await ws.read()
+    assert end["tasks"][0]["status"] == "completed"
+    assert end["detail"]["messages"] == [] and end["detail"]["final_seq"] == 2
     panel.records.remove(record)
     panel.notify()
     assert (await ws.read())["removed"] == ["abc"]
@@ -292,3 +304,37 @@ async def test_websocket_stream(plugin_module, tmp_path, monkeypatch):
     await panel.close()
     await asyncio.wait_for(worker, 1)
     assert ws.code == 1012 and not panel.listeners
+
+
+@pytest.mark.asyncio
+async def test_chat_and_status_share_final_message_cap(plugin_module):
+    notices = []
+
+    async def publish(sid, chain, is_mentioned):
+        notices.append(chain[0])
+
+    plugin = plugin_module.LocalCodingAgentsPlugin(
+        SimpleNamespace(publish_notice=publish), {}
+    )
+    plugin.allowed_sessions = {"qq:dm:1"}
+    plugin.max_output_chars = 1000
+    record = dict(
+        id="one",
+        agent="codex",
+        sid="qq:dm:1",
+        workspace="/work",
+        status="completed",
+        messages=[
+            dict(seq=1, type="assistant", content="progress", clipped=False),
+            dict(seq=2, type="final", content="🌧" * 1200, clipped=False),
+        ],
+    )
+    plugin.panel = SimpleNamespace(records=[record], closing=False)
+    await plugin._panel_notice(record)
+    status = json.loads(
+        await plugin.coding_task_status(SimpleNamespace(sid=record["sid"]))
+    )
+    text = status[0]["result"]
+    assert len(text) == 1000 and text.endswith("[truncated]")
+    assert notices[0].endswith(text) and "progress" not in notices[0]
+    assert (await plugin.task_detail("one", 1))["messages"][0]["content"] == "🌧" * 1200

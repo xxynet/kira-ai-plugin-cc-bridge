@@ -4,7 +4,7 @@ import {messages} from './i18n.js';
 const $ = id => document.getElementById(id);
 const bridge = globalThis.PluginPageContext;
 let lang = navigator.language.startsWith('zh') ? 'zh' : 'en';
-let selected = null, detail = null, output = '', generation = 0;
+let selected = null, detail = null, generation = 0;
 let busy = false, connected = null, tasks = [], sessions = [];
 let historyKey, sessionKey;
 const drafts = new Map();
@@ -107,8 +107,8 @@ function renderDetail() {
     $('failure').textContent = t(r.failure) +
       (Number.isInteger(r.exit_code) ? ' (' + t('exitCode') + ' ' + r.exit_code + ')' : '');
   }
-  $('truncated').hidden = !r.truncated;
-  const text = output || t(active(r) ? 'waiting' : 'noOutput');
+  $('truncated').hidden = !(r.first_seq > 1 || r.messages.some(m => m.clipped));
+  const text = r.messages.map(m => m.content + (m.clipped ? '…' : '')).join('\n') || t(active(r) ? 'waiting' : 'noOutput');
   if ($('instruction').textContent !== r.instruction) $('instruction').textContent = r.instruction;
   if ($('output').textContent !== text) $('output').textContent = text;
 }
@@ -144,7 +144,6 @@ function resetSelection(id) {
   generation++;
   selected = id;
   detail = null;
-  output = '';
   $('reader').scrollTop = 0;
   renderList();
   renderDetail();
@@ -178,8 +177,12 @@ function update(data) {
   }
   const r = data.detail;
   if (r && r.id === selected && (r.reset || detail)) {
-    detail = r.reset ? r : {...detail, ...r};
-    output = (r.reset ? '' : output) + r.output;
+    const messages = r.reset ? [] : detail.messages.filter(m => m.seq >= r.first_seq);
+    for (const message of r.messages) {
+      if (!messages.length || message.seq > messages.at(-1).seq) messages.push(message);
+    }
+    if (r.final_seq && messages.at(-1)?.seq === r.final_seq) messages.at(-1).type = 'final';
+    detail = {...(r.reset ? {} : detail), ...r, messages};
   }
   if (data.tasks) renderList();
   renderDetail();

@@ -16,7 +16,9 @@ import uuid
 from contextlib import closing, suppress
 from pathlib import Path
 
-LIMIT = 50000
+MESSAGE_LIMIT = 50000
+HISTORY_LIMIT = 100000
+MESSAGE_COUNT = 1000
 ACTIVE = {"queued", "running"}
 
 
@@ -159,6 +161,60 @@ def redact(text: str) -> str:
     )
 
 
+def assistant_text(payload):
+    """Extract visible CLI messages without tool arguments or reasoning."""
+    kind = payload.get("type")
+    if kind == "item.completed":
+        item = payload.get("item")
+        if isinstance(item, dict) and item.get("type") == "agent_message":
+            return item.get("text")
+    elif kind == "assistant":
+        message = payload.get("message")
+        if isinstance(message, dict):
+            return "\n".join(
+                c["text"]
+                for c in message.get("content", [])
+                if isinstance(c, dict)
+                and c.get("type") == "text"
+                and isinstance(c.get("text"), str)
+            )
+    elif kind == "result" and isinstance(payload.get("result"), str):
+        return payload["result"]
+    return None
+
+
+def append_message(record, text, *, created=None, clipped=False):
+    messages = record["messages"]
+    messages.append(
+        dict(
+            seq=messages[-1]["seq"] + 1 if messages else 1,
+            type="assistant",
+            content=text[:MESSAGE_LIMIT],
+            created=time.time() if created is None else created,
+            clipped=clipped or len(text) > MESSAGE_LIMIT,
+        )
+    )
+    size = sum(len(m["content"]) for m in messages)
+    while size > HISTORY_LIMIT or len(messages) > MESSAGE_COUNT:
+        size -= len(messages.pop(0)["content"])
+
+
+def task_result(record, limit):
+    if record.get("reason"):
+        text, clipped = record["reason"], False
+    elif record["status"] != "completed":
+        return ""
+    elif record["messages"]:
+        last = record["messages"][-1]
+        text, clipped = last["content"], last["clipped"]
+    else:
+        return "CLI ended without text output"
+    if clipped or len(text) > limit:
+        marker = "\n[truncated]"
+        return text[: max(0, limit - len(marker))] + marker[:limit]
+    return text
+
+
 class TaskStore:
     """Run SQLite operations on worker threads, with one writer per panel."""
 
@@ -166,14 +222,29 @@ class TaskStore:
         self.path = path
         with closing(sqlite3.connect(path)) as db, db:
             db.row_factory = sqlite3.Row
+            db.execute("BEGIN IMMEDIATE")
+            legacy = any(
+                row["name"] == "output"
+                for row in db.execute("PRAGMA table_info(tasks)")
+            )
+            if legacy:
+                db.execute("ALTER TABLE tasks RENAME TO old_tasks")
             db.execute("""CREATE TABLE IF NOT EXISTS tasks (
                 seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL,
                 sid TEXT NOT NULL, agent TEXT NOT NULL, instruction TEXT NOT NULL,
                 workspace TEXT NOT NULL, requested_workspace TEXT NOT NULL, new_session INTEGER NOT NULL,
                 created REAL NOT NULL, started REAL, ended REAL, status TEXT NOT NULL,
-                output TEXT NOT NULL, result TEXT NOT NULL, truncated INTEGER NOT NULL,
+                reason TEXT,
                 failure TEXT, exit_code INTEGER, cli_error INTEGER
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS messages (
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                seq INTEGER NOT NULL, type TEXT NOT NULL, content TEXT NOT NULL,
+                created REAL NOT NULL, clipped INTEGER NOT NULL,
+                PRIMARY KEY(task_id,seq)
+            )""")
+            if legacy:
+                self._migrate(db)
             db.execute("""CREATE TABLE IF NOT EXISTS sessions (
                 sid TEXT NOT NULL, workspace TEXT NOT NULL, agent TEXT NOT NULL,
                 executable TEXT NOT NULL, session_id TEXT,
@@ -189,12 +260,40 @@ class TaskStore:
                 record = {
                     k: row[k] for k in row.keys() if k != "seq" and row[k] is not None
                 }
-                record["offset"] = len(record["output"])
-                record["truncated"] = bool(record["truncated"])
+                record["messages"] = [
+                    dict(m, clipped=bool(m["clipped"]))
+                    for m in db.execute(
+                        "SELECT seq,type,content,created,clipped FROM messages WHERE task_id=? ORDER BY seq",
+                        (record["id"],),
+                    )
+                ]
                 if "cli_error" in record:
                     record["cli_error"] = bool(record["cli_error"])
                 record["new_session"] = bool(record["new_session"])
                 self.records.append(record)
+
+    @classmethod
+    def _migrate(cls, db):
+        # The previous flat transcript did not preserve message boundaries.
+        for row in db.execute("SELECT * FROM old_tasks ORDER BY seq"):
+            r = dict(row, messages=[])
+            output = r.pop("output").removesuffix("\n")
+            result = r.pop("result")
+            if r["status"] == "completed" and result:
+                if output == result or output.endswith("\n" + result):
+                    output = output[: -len(result)].removesuffix("\n")
+            else:
+                r["reason"] = result or None
+                result = ""
+            if output:
+                append_message(
+                    r, output, created=r["created"], clipped=bool(r["truncated"])
+                )
+            if result:
+                append_message(r, result, created=r["ended"] or r["created"])
+                r["messages"][-1]["type"] = "final"
+            cls._write_tasks(db, [r])
+        db.execute("DROP TABLE old_tasks")
 
     def resume(self, identity):
         with closing(sqlite3.connect(self.path)) as db:
@@ -210,26 +309,17 @@ class TaskStore:
             )
         return row[0] if row else None
 
+    def append(self, record):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("PRAGMA foreign_keys=ON")
+            self._write_messages(db, record)
+
     def write(self, records, session=None, removed=None):
         with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("PRAGMA foreign_keys=ON")
             if removed is not None:
                 db.execute("DELETE FROM tasks WHERE id=?", (removed,))
-            db.executemany(
-                """INSERT INTO tasks
-                (id,sid,agent,instruction,workspace,requested_workspace,new_session,created,started,ended,status,output,result,truncated,failure,exit_code,cli_error)
-                VALUES (:id,:sid,:agent,:instruction,:workspace,:requested_workspace,:new_session,:created,:started,:ended,:status,:output,:result,:truncated,:failure,:exit_code,:cli_error)
-                ON CONFLICT(id) DO UPDATE SET
-                    started=excluded.started, ended=excluded.ended, status=excluded.status,
-                    output=excluded.output, result=excluded.result, truncated=excluded.truncated,
-                    failure=excluded.failure, exit_code=excluded.exit_code, cli_error=excluded.cli_error""",
-                (
-                    dict.fromkeys(
-                        ("started", "ended", "failure", "exit_code", "cli_error")
-                    )
-                    | r
-                    for r in records
-                ),
-            )
+            self._write_tasks(db, records)
             if session is not None:
                 db.execute(
                     """INSERT INTO sessions (sid,workspace,agent,executable,session_id)
@@ -237,6 +327,55 @@ class TaskStore:
                     DO UPDATE SET session_id=excluded.session_id""",
                     session,
                 )
+
+    @staticmethod
+    def _write_tasks(db, records):
+        db.executemany(
+            """INSERT INTO tasks
+            (id,sid,agent,instruction,workspace,requested_workspace,new_session,created,started,ended,status,reason,failure,exit_code,cli_error)
+            VALUES (:id,:sid,:agent,:instruction,:workspace,:requested_workspace,:new_session,:created,:started,:ended,:status,:reason,:failure,:exit_code,:cli_error)
+            ON CONFLICT(id) DO UPDATE SET
+                started=excluded.started, ended=excluded.ended, status=excluded.status,
+                reason=excluded.reason,
+                failure=excluded.failure, exit_code=excluded.exit_code, cli_error=excluded.cli_error""",
+            (
+                dict.fromkeys(
+                    ("started", "ended", "reason", "failure", "exit_code", "cli_error")
+                )
+                | r
+                for r in records
+            ),
+        )
+        for r in records:
+            TaskStore._write_messages(db, r)
+
+    @staticmethod
+    def _write_messages(db, r):
+        messages = r["messages"]
+        if not messages:
+            return
+        key = r["id"]
+        first = messages[0]["seq"]
+        if first > 1:
+            db.execute("DELETE FROM messages WHERE task_id=? AND seq<?", (key, first))
+        last = (
+            db.execute(
+                "SELECT max(seq) FROM messages WHERE task_id=?", (key,)
+            ).fetchone()[0]
+            or 0
+        )
+        db.executemany(
+            "INSERT INTO messages(task_id,seq,type,content,created,clipped) VALUES (?,?,?,?,?,?)",
+            (
+                (key, m["seq"], m["type"], m["content"], m["created"], m["clipped"])
+                for m in messages[max(0, last - first + 1) :]
+            ),
+        )
+        if messages[-1]["type"] == "final" and last == messages[-1]["seq"]:
+            db.execute(
+                "UPDATE messages SET type='final' WHERE task_id=? AND seq=? AND type!='final'",
+                (key, last),
+            )
 
 
 def queue_key(record):
@@ -263,22 +402,24 @@ class TaskPanel:
         for listener in self.listeners:
             listener(task_id)
 
-    async def save(self, *records, session=None, removed=None):
+    async def save(self, *records, session=None, removed=None, incremental=False):
         if not records:
             return
         async with self._save_lock:
-            write = asyncio.create_task(
-                asyncio.to_thread(
-                    self.store.write, [r.copy() for r in records], session, removed
-                )
+            rows = [dict(r, messages=r["messages"].copy()) for r in records]
+            operation = (
+                asyncio.to_thread(self.store.append, rows[0])
+                if incremental
+                else asyncio.to_thread(self.store.write, rows, session, removed)
             )
+            write = asyncio.create_task(operation)
             try:
                 await asyncio.shield(write)
             except asyncio.CancelledError:
                 await write
                 raise
             finally:
-                self.notify()
+                self.notify(records[0]["id"] if incremental else None)
 
     def identity(self, record):
         agent = record["agent"]
@@ -343,10 +484,7 @@ class TaskPanel:
                 instruction=redact(prompt),
                 status="queued",
                 created=time.time(),
-                output="",
-                offset=0,
-                result="",
-                truncated=False,
+                messages=[],
             )
             old = (
                 next((r for r in self.records if r["status"] not in ACTIVE), None)
@@ -359,7 +497,7 @@ class TaskPanel:
                 await self.save(record, removed=old["id"] if old else None)
             except asyncio.CancelledError:
                 record.update(
-                    status="cancelled", ended=time.time(), result="Submission cancelled"
+                    status="cancelled", ended=time.time(), reason="Submission cancelled"
                 )
                 self._prompts.pop(record["id"], None)
                 await self.save(record, removed=old["id"] if old else None)
@@ -381,7 +519,7 @@ class TaskPanel:
         changed = []
         for r in self.records:
             if queue_key(r) == key and r["status"] in ACTIVE:
-                r.update(status="cancelled", ended=time.time(), result=reason)
+                r.update(status="cancelled", ended=time.time(), reason=reason)
                 self._prompts.pop(r["id"], None)
                 changed.append(r)
         return changed
@@ -410,11 +548,15 @@ class TaskPanel:
                     )
                     current["status"] = status
                     if status == "completed":
+                        if current["messages"]:
+                            current["messages"][-1] = dict(
+                                current["messages"][-1], type="final"
+                            )
                         session = (*self.identity(current), session_id)
                 except asyncio.TimeoutError:
-                    current.update(status="timed_out", result="Task timed out")
+                    current.update(status="timed_out", reason="Task timed out")
                 except asyncio.CancelledError:
-                    current.update(status="cancelled", result="Task cancelled")
+                    current.update(status="cancelled", reason="Task cancelled")
                 except Exception as exc:
                     self.plugin.log.exception("CC Bridge task %s failed", current["id"])
                     current.update(
@@ -422,7 +564,7 @@ class TaskPanel:
                         failure=exc.code
                         if isinstance(exc, TaskError)
                         else "executionFailed",
-                        result=str(exc)
+                        reason=str(exc)
                         if isinstance(exc, TaskError)
                         else f"Task failed ({type(exc).__name__}). Check KiraAI logs.",
                     )
@@ -483,6 +625,8 @@ class TaskPanel:
         async def read(stream):
             buffer = bytearray()
             while chunk := await stream.read(65536):
+                messages = record["messages"]
+                previous = messages[-1] if messages else None
                 pieces = chunk.split(b"\n")
                 for index, part in enumerate(pieces):
                     buffer.extend(part)
@@ -491,8 +635,11 @@ class TaskPanel:
                     if index < len(pieces) - 1:
                         self.consume(record, buffer, sessions, agent)
                         buffer.clear()
+                if messages and messages[-1] is not previous:
+                    await self.save(record, incremental=True)
             if buffer:
                 self.consume(record, buffer, sessions, agent)
+                await self.save(record, incremental=True)
 
         exit_code = await _run_cli(
             command,
@@ -506,16 +653,11 @@ class TaskPanel:
             record["failure"] = "cliFailed"
             record["exit_code"] = exit_code
             reason = f"exit {exit_code}" if exit_code else "error event"
-            record["result"] = f"{agent} failed ({reason}). Check KiraAI logs."
+            record["reason"] = f"{agent} failed ({reason}). Check KiraAI logs."
             self.plugin.log.error(
-                "CC Bridge task %s: %s", record["id"], record["result"]
+                "CC Bridge task %s: %s", record["id"], record["reason"]
             )
             return "failed", None
-        if not record["result"]:
-            record["result"] = (
-                record["output"][-self.plugin.max_output_chars :]
-                or "CLI ended without text output"
-            )
         return "completed", sessions[agent]
 
     def consume(self, record, line, sessions, agent):
@@ -541,39 +683,19 @@ class TaskPanel:
         if kind in {"error", "turn.failed"} or payload.get("is_error"):
             record["cli_error"] = True
             self.plugin.log.error("CC Bridge task %s: %s", record["id"], text)
-        # Only expose assistant text, never raw tool arguments or reasoning.
-        item = payload.get("item", {})
-        text = ""
-        if (
-            isinstance(item, dict)
-            and item.get("type") == "agent_message"
-            and kind == "item.completed"
-        ):
-            text = item.get("text", "")
-            record["result"] = redact(str(text))[: self.plugin.max_output_chars]
-        if kind == "assistant":
-            message = payload.get("message", {})
-            if isinstance(message, dict):
-                text = "\n".join(
-                    str(c.get("text", ""))
-                    for c in message.get("content", [])
-                    if isinstance(c, dict) and c.get("type") == "text"
-                )
-        if kind == "result" and isinstance(payload.get("result"), str):
-            text = payload["result"]
-            record["result"] = redact(text)[: self.plugin.max_output_chars]
+        text = assistant_text(payload)
         if not text:
             return
-        text = redact(str(text)) + "\n"
-        if kind == "result" and record["output"].endswith(text):
+        text = redact(str(text))
+        messages = record["messages"]
+        if (
+            kind == "result"
+            and messages
+            and messages[-1]["clipped"] == (len(text) > MESSAGE_LIMIT)
+            and messages[-1]["content"] == text[:MESSAGE_LIMIT]
+        ):
             return
-        if record["truncated"]:
-            return
-        available = LIMIT - len(record["output"])
-        record["output"] += text[:available]
-        record["offset"] = len(record["output"])
-        record["truncated"] |= len(text) > available
-        self.notify(record.get("id"))
+        append_message(record, text)
 
     async def cancel(self, sid, task_id=None, *, workspace=""):
         self.allowed(sid)
@@ -625,7 +747,7 @@ class TaskPanel:
         remaining = [r for r in self.records if r["status"] in ACTIVE]
         for record in remaining:
             record.update(
-                status="cancelled", ended=time.time(), result="Plugin shut down"
+                status="cancelled", ended=time.time(), reason="Plugin shut down"
             )
         self._prompts.clear()
         self.workers.clear()

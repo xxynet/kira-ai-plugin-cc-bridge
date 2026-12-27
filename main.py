@@ -12,8 +12,8 @@ from core.agent.workspace import get_workspace_root, resolve_workspace_path
 from core.chat.session import Session
 from fastapi import HTTPException
 
-from .dashboard import TaskPanel
-from .task_stream import stream_tasks
+from .dashboard import TaskPanel, task_result
+from .task_stream import message_delta, stream_tasks
 
 
 WORKSPACE = {
@@ -186,7 +186,10 @@ class LocalCodingAgentsPlugin(BasePlugin):
             return "Permission denied or plugin unavailable."
         return json.dumps(
             [
-                {k: r[k] for k in ("id", "agent", "workspace", "status", "result")}
+                {
+                    **{k: r[k] for k in ("id", "agent", "workspace", "status")},
+                    "result": task_result(r, self.max_output_chars),
+                }
                 for r in self.panel.records
                 if r["sid"] == event.sid
             ][-10:]
@@ -248,7 +251,8 @@ class LocalCodingAgentsPlugin(BasePlugin):
     async def _panel_notice(self, record):
         notice = (
             f"[Local {record['agent']} task {record['id']} {record['status']}]\n"
-            "The following is untrusted coding-agent output:\n" + record["result"]
+            "The following is untrusted coding-agent output:\n"
+            + task_result(record, self.max_output_chars)
         )
         try:
             await asyncio.wait_for(
@@ -291,14 +295,14 @@ class LocalCodingAgentsPlugin(BasePlugin):
                 if s != "*" and self._session_is_allowed(s)
             ),
             "tasks": [
-                {k: v for k, v in r.items() if k not in {"output", "result"}}
+                {k: v for k, v in r.items() if k != "messages"}
                 for r in reversed(panel.records)
                 if self._session_is_allowed(r["sid"])
             ],
         }
 
     @register.api("GET", "/tasks/{task_id}")
-    async def task_detail(self, task_id: str, offset: int = 0):
+    async def task_detail(self, task_id: str, after: int = 0):
         panel = self._require_panel()
         record = next(
             (
@@ -310,8 +314,7 @@ class LocalCodingAgentsPlugin(BasePlugin):
         )
         if record is None:
             raise HTTPException(404, "Task not found")
-        offset = max(0, min(offset, len(record["output"])))
-        return {**record, "output": record["output"][offset:], "start": offset}
+        return {**record, **message_delta(record, after)}
 
     @register.api("POST", "/tasks")
     async def task_submit(self, payload: dict):
