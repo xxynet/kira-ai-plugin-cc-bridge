@@ -11,7 +11,7 @@ test('page translations exist and rendering uses textContent',async()=>{
  assert.ok(!js.includes('innerHTML'));
 });
 test('API uses host session cookie and preserves exact plugin route',async()=>{
- globalThis.location={pathname:'/page/plugin/kira-ai-plugin-cc-bridge/dashboard/'};
+ globalThis.location={href:'https://host/',protocol:'https:',pathname:'/page/plugin/kira-ai-plugin-cc-bridge/dashboard/'};
  let request;
  globalThis.fetch=async(...args)=>{request=args;return {ok:true,json:async()=>({tasks:[]})};};
  const {api}=await import('../web/js/api.js');
@@ -23,6 +23,17 @@ test('API uses host session cookie and preserves exact plugin route',async()=>{
 });
 
 function installPageFixture() {
+ globalThis.WebSocket=class {
+  static OPEN=1;
+  readyState=1;
+  sent=[];
+  constructor(url){
+   assert.equal(String(url),'wss://host/ws/plugin/kira-ai-plugin-cc-bridge/tasks');
+   get.socket=this;
+  }
+  send(id){this.sent.push(id);}
+  push(data){this.onmessage({data:JSON.stringify(data)});}
+ };
  class Element {
   constructor(){this.value='';this.textContent='';this.children=[];this.dataset={};}
   replaceChildren(...children){this.children=children;}
@@ -33,7 +44,8 @@ function installPageFixture() {
  const get=id=>{if(!elements.has(id)) elements.set(id,new Element());return elements.get(id);};
  globalThis.document={getElementById:get,documentElement:{},querySelectorAll:()=>[],createElement:()=>new Element()};
  Object.defineProperty(globalThis,'navigator',{configurable:true,value:{language:'en'}});
- globalThis.location={pathname:'/page/plugin/kira-ai-plugin-cc-bridge/dashboard/'};
+ globalThis.location={href:'https://host/',protocol:'https:',pathname:'/page/plugin/kira-ai-plugin-cc-bridge/dashboard/'};
+ get.snapshot=(tasks=[],sessions=tasks.map(t=>t.sid))=>get.socket.push({snapshot:true,tasks,sessions,allow_custom_workspace:true});
  return get;
 }
 
@@ -44,9 +56,8 @@ test('session picker filters tasks and updates the queue action',async()=>{
  const tasks=['running','completed'].map((status,index)=>({
   id:String(index),sid:'chat:'+index,status,instruction:'task',created:1,agent:'codex'
  }));
- globalThis.fetch=async()=>({ok:true,json:async()=>({tasks,sessions:tasks.map(r=>r.sid)})});
  try {
-  await import('../web/js/app.js?picker');
+  await import('../web/js/app.js?picker'); get.snapshot(tasks);
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(get('sessions').children.length,3);
   for(const [sid,label] of [['chat:0','queue'],['chat:1','submit'],['','submit']]){
@@ -63,9 +74,8 @@ test('session changes isolate drafts and Enter in the session field cannot submi
  const get=installPageFixture();
  const timer=globalThis.setTimeout;
  globalThis.setTimeout=()=>0;
- globalThis.fetch=async()=>({ok:true,json:async()=>({tasks:[],sessions:['A','B']})});
  try {
-  await import('../web/js/app.js?drafts');
+  await import('../web/js/app.js?drafts'); get.snapshot([],['A','B']);
   get('session').value='A'; get('session').oninput();
   get('agent').value='claude'; get('workspace').value='backend'; get('new-session').checked=true;
   get('prompt').value='draft A';
@@ -83,52 +93,55 @@ test('session changes isolate drafts and Enter in the session field cannot submi
  } finally {globalThis.setTimeout=timer;}
 });
 
-for(const kind of ['evicted','404']){
- test('clears unavailable detail without disconnecting: '+kind,async()=>{
-  const get=installPageFixture();
-  const timer=globalThis.setTimeout;
-  let poll, removed=false, reads=0;
-  globalThis.setTimeout=fn=>{poll=fn;};
-  const task={id:'one',sid:'A',status:'running',created:1,agent:'codex',instruction:'private',output:'secret',offset:6};
-  globalThis.fetch=async url=>{
-   if(url.endsWith('/tasks'))return {ok:true,json:async()=>({tasks:removed && kind==='evicted'?[]:[task],sessions:['A']})};
-   reads++;
-   return removed?{ok:false,status:404}:{ok:true,json:async()=>task};
-  };
-  try{
-   await import('../web/js/app.js?removed='+kind);
-   await new Promise(resolve=>setImmediate(resolve));
-   get('history').children[0].onclick();
-   await new Promise(resolve=>setImmediate(resolve));
-   assert.equal(get('output').textContent,'secret');
-   removed=true;
-   await poll(); await poll();
-   assert.equal(reads,kind==='evicted'?1:2);
-   assert.equal(get('detail').hidden,true);
-   assert.equal(get('output').textContent,'');
-   assert.equal(get('connection').dataset.state,'online');
-  }finally{globalThis.setTimeout=timer;}
- });
-}
+test('stream applies deltas, resubscribes on reconnect and clears evicted details',async()=>{
+ const get=installPageFixture();
+ const timer=globalThis.setTimeout;
+ let reconnect;
+ globalThis.setTimeout=fn=>{reconnect=fn;};
+ globalThis.fetch=()=>assert.fail('no polling');
+ const task={id:'one',sid:'A',status:'running',created:1,agent:'codex',instruction:'preview'};
+ try{
+  await import('../web/js/app.js?stream');
+  get.snapshot([task]);
+  assert.equal(reconnect,undefined);
+  get('history').children[0].onclick();
+  assert.deepEqual(get.socket.sent,['one']);
+  get.socket.push({detail:{...task,instruction:'full',reset:true,output:'你好'}});
+  get.socket.push({detail:{id:'one',status:'running',output:'🌧'}});
+  assert.equal(get('output').textContent,'你好🌧');
+  assert.equal(get('instruction').textContent,'full');
+  get.socket.onclose();
+  assert.equal(get('connection').dataset.state,'offline');
+  reconnect();
+  get.snapshot([task]);
+  assert.deepEqual(get.socket.sent,['one']);
+  get.socket.push({detail:{...task,reset:true,output:'你好🌧!'}});
+  assert.equal(get('output').textContent,'你好🌧!');
+  get.socket.push({tasks:[{...task,status:'completed'}],removed:[]});
+  assert.equal(get('submit-label').textContent,messages.en.submit);
+  get.socket.push({tasks:[],removed:['one']});
+  assert.equal(get('detail').hidden,true);
+  assert.equal(get('output').textContent,'');
+  assert.equal(get('connection').dataset.state,'online');
+ }finally{globalThis.setTimeout=timer;}
+});
 
 test('switching sessions ignores stale task details and pending submit responses',async()=>{
  const get=installPageFixture();
  const realTimeout=globalThis.setTimeout;
  globalThis.setTimeout=()=>0;
- let resolveDetail,resolveSubmit;
+ let resolveSubmit;
  const task={id:'task-1',sid:'chat:1',agent:'codex',status:'running',created:1,instruction:'first'};
  globalThis.fetch=async(url,options)=>{
   if(options.method==='POST') return new Promise(resolve=>{resolveSubmit=()=>resolve({ok:true,json:async()=>({id:'task-1'})});});
-  if(url.includes('/tasks/task-1')) return new Promise(resolve=>{resolveDetail=()=>resolve({ok:true,json:async()=>({...task,output:'old session output',offset:18})});});
-  return {ok:true,json:async()=>({sessions:['chat:1','chat:2'],tasks:[task]})};
  };
  const tick=()=>new Promise(resolve=>setImmediate(resolve));
  try{
-  await import('../web/js/app.js'); await tick();
+  await import('../web/js/app.js'); get.snapshot([task]);
   get('history').children[0].onclick(); await tick();
-  assert.equal(typeof resolveDetail,'function');
+  assert.deepEqual(get.socket.sent,[task.id]);
   get('session').value='chat:2';get('session').oninput();
-  resolveDetail(); await tick();
+  get.socket.push({detail:{...task,reset:true,output:'old session output'}});
   assert.equal(get('output').textContent,'');
   get('session').value='chat:1';get('session').oninput();
   get('agent').value='codex';get('prompt').value='pending instruction';
@@ -153,10 +166,9 @@ test('embedded interrupt dialog only cancels the confirmed task',async()=>{
   if(options.method==='POST') requests.push(url);
   return {ok:true,json:async()=>url.endsWith('/tasks') ? {sessions:[task.sid],tasks:[task]} : task};
  };
- const tick=()=>new Promise(resolve=>setImmediate(resolve));
  try {
-  await import('../web/js/app.js?dialog'); await tick();
-  get('history').children[0].onclick(); await tick();
+  await import('../web/js/app.js?dialog'); get.snapshot([task]);
+  get('history').children[0].onclick(); get.socket.push({detail:{...task,reset:true}});
   const dialog=get('interrupt');
   get('cancel').onclick();
   assert.equal(dialog.open,true);
@@ -183,10 +195,9 @@ test('history restores project and agent, submit starts a fresh conversation onc
   if(options.method==='POST')payload=JSON.parse(options.body);
   return {ok:true,json:async()=>options.method==='POST'||!url.endsWith('/tasks')?task:{sessions:[task.sid],tasks:[task]}};
  };
- const tick=()=>new Promise(resolve=>setImmediate(resolve));
  try{
-  await import('../web/js/app.js?workspace'); await tick();
-  get('history').children[0].onclick(); await tick();
+  await import('../web/js/app.js?workspace'); get.snapshot([task]);
+  get('history').children[0].onclick(); get.socket.push({detail:{...task,reset:true}});
   assert.equal(get('task-workspace').textContent,'/project/api');
   assert.equal(get('workspace').value,'api');
   assert.equal(get('agent').value,'claude');

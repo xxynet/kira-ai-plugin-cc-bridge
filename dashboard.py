@@ -174,6 +174,11 @@ class TaskPanel:
         self.closing = False
         self.lock = asyncio.Lock()
         self._save_lock = asyncio.Lock()
+        self.listeners = set()
+
+    def notify(self, task_id=None):
+        for listener in self.listeners:
+            listener(task_id)
 
     async def save(self, *records, session=None, removed=None):
         if not records:
@@ -189,6 +194,8 @@ class TaskPanel:
             except asyncio.CancelledError:
                 await write
                 raise
+            finally:
+                self.notify()
 
     def identity(self, record):
         agent = record["agent"]
@@ -279,6 +286,7 @@ class TaskPanel:
             except Exception:
                 self._prompts.pop(record["id"], None)
                 self.records.remove(record)
+                self.notify()
                 raise
             if old:
                 self.records.remove(old)
@@ -522,10 +530,13 @@ class TaskPanel:
         text = redact(str(text)) + "\n"
         if kind == "result" and record["output"].endswith(text):
             return
+        if record["truncated"]:
+            return
         available = LIMIT - len(record["output"])
         record["output"] += text[:available]
         record["offset"] = len(record["output"])
         record["truncated"] |= len(text) > available
+        self.notify(record.get("id"))
 
     async def cancel(self, sid, task_id=None, *, workspace=""):
         self.allowed(sid)
@@ -568,6 +579,7 @@ class TaskPanel:
     async def close(self):
         async with self.lock:
             self.closing = True
+            self.notify()
             workers = list(self.workers.values())
             for key, worker in self.workers.items():
                 if key not in self.stopping:

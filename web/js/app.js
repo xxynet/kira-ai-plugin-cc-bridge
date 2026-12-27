@@ -1,10 +1,10 @@
-import {api} from './api.js';
+import {api, watchTasks} from './api.js';
 import {messages} from './i18n.js';
 
 const $ = id => document.getElementById(id);
 const bridge = globalThis.PluginPageContext;
 let lang = navigator.language.startsWith('zh') ? 'zh' : 'en';
-let selected = null, detail = null, output = '', cursor = 0, generation = 0;
+let selected = null, detail = null, output = '', generation = 0;
 let busy = false, connected = null, tasks = [], sessions = [];
 let historyKey, sessionKey;
 const drafts = new Map();
@@ -52,7 +52,7 @@ function renderList() {
   }
   $('sessions').value = sid;
 
-  // Keep keyboard focus and scroll position stable between polls.
+  // Keep keyboard focus and scroll position stable during updates.
   const key = JSON.stringify([lang, sid, selected, visible.map(r => [r.id, r.status])]);
   if (key === historyKey) return;
   historyKey = key;
@@ -70,7 +70,7 @@ function renderList() {
     const time = document.createElement('time');
     time.textContent = formatDate(r.created);
     const title = document.createElement('strong');
-    title.textContent = r.instruction.slice(0, 160);
+    title.textContent = r.instruction;
     const source = document.createElement('small');
     source.textContent = agentName(r.agent) + (sid ? '' : '  ·  ' + r.sid);
     if (r.workspace) {
@@ -145,7 +145,6 @@ function resetSelection(id) {
   selected = id;
   detail = null;
   output = '';
-  cursor = 0;
   $('reader').scrollTop = 0;
   renderList();
   renderDetail();
@@ -154,48 +153,36 @@ function resetSelection(id) {
 
 function select(id) {
   resetSelection(id);
-  return refresh();
+  if (connected) subscribe(id);
 }
 
-async function refresh() {
-  const token = generation;
-  try {
-    const data = await api('/tasks');
-    if (token !== generation) return;
+function update(data) {
+  if (data.snapshot) {
     tasks = data.tasks;
-    sessions = data.sessions;
-    $('workspace').hidden = data.allow_custom_workspace === false;
-    if (selected && !tasks.some(r => r.id === selected)) {
-      resetSelection(null);
-    } else if (selected) {
-      const requested = cursor;
-      let r;
-      try {
-        r = await api(`/tasks/${encodeURIComponent(selected)}?offset=${requested}`);
-      } catch (error) {
-        if (token !== generation) return;
-        if (error.status !== 404) throw error;
-        tasks = tasks.filter(task => task.id !== selected);
-        resetSelection(null);
-      }
-      if (r) {
-        if (token !== generation || requested !== cursor) return;
-        detail = r;
-        output += r.output;
-        cursor = r.offset;
-      }
-    }
+    $('workspace').hidden = !data.allow_custom_workspace;
     if (connected === false) $('error').textContent = '';
     connected = true;
-    renderList();
-    renderDetail();
-  } catch {
-    if (token === generation) {
-      connected = false;
-      renderList();
-      showError();
-    }
+    if (selected && !tasks.some(r => r.id === selected)) resetSelection(null);
+    if (selected) subscribe(selected);
+  } else if (data.tasks) {
+    const changes = new Map(data.tasks.map(r => [r.id, r]));
+    const existing = new Set(tasks.map(r => r.id));
+    tasks = [
+      ...data.tasks.filter(r => !existing.has(r.id)),
+      ...tasks.filter(r => !data.removed.includes(r.id)).map(r => changes.get(r.id) || r),
+    ];
   }
+  if (data.sessions) sessions = data.sessions;
+  if (selected && (data.missing === selected || data.removed?.includes(selected))) {
+    select(null);
+  }
+  const r = data.detail;
+  if (r && r.id === selected && (r.reset || detail)) {
+    detail = r.reset ? r : {...detail, ...r};
+    output = (r.reset ? '' : output) + r.output;
+  }
+  if (data.tasks) renderList();
+  renderDetail();
 }
 
 function showError() { $('error').textContent = t('error'); }
@@ -233,9 +220,7 @@ $('compose').onsubmit = async e => {
     }
     if (JSON.stringify(drafts.get(sid)) === JSON.stringify(submitted)) drafts.delete(sid);
     if (submittedGeneration === generation) {
-      await select(r.id);
-    } else {
-      await refresh();
+      select(r.id);
     }
   } catch (err) {
     $('error').textContent = t(err.status === 400 ? 'invalidTask' : 'error');
@@ -264,7 +249,6 @@ interrupt.onclose = async () => {
   }
   try {
     await api(`/tasks/${encodeURIComponent(target.id)}/cancel`, {});
-    await refresh();
   } catch {
     showError();
   }
@@ -275,8 +259,7 @@ function applyContext(context) {
 }
 bridge?.onContext?.(applyContext);
 applyContext(bridge?.getContext?.());
-async function poll() {
-  await refresh();
-  setTimeout(poll, 1000);
-}
-poll();
+const subscribe = watchTasks(update, () => {
+  connected = false;
+  renderList();
+});

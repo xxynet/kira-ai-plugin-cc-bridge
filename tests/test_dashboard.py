@@ -242,14 +242,24 @@ async def test_guard_kills_group_when_parent_dies(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_queue_limit(setup):
+async def test_queue_limit(setup, monkeypatch):
     _, panel = setup
+
+    async def wait_for_cancel(record):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(panel, "execute", wait_for_cancel)
+    changed = asyncio.Event()
+    panel.listeners.add(lambda task_id: changed.set())
     for _ in range(9):
         await panel.submit("chat:1", "codex", "next", queue=True)
     with pytest.raises(ValueError):
         await panel.submit("chat:1", "codex", "overflow", queue=True)
+    changed.clear()
     await panel.cancel("chat:1")
     await finished(panel)
+    assert changed.is_set()
+    assert all(r["status"] == "cancelled" for r in panel.records)
 
 
 @pytest.mark.asyncio

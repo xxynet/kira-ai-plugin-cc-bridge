@@ -1,5 +1,6 @@
 """Plugin contract tests using a minimal KiraAI interface fixture, not a live host."""
 
+import asyncio
 import importlib.util
 import json
 from pathlib import Path
@@ -193,3 +194,101 @@ async def test_workspace_and_routing(plugin_module, tmp_path, monkeypatch):
         assert {"workspace", "new_session"} <= tool.registration[1][2][
             "properties"
         ].keys()
+
+
+@pytest.mark.asyncio
+async def test_websocket_stream(plugin_module, tmp_path, monkeypatch):
+    from fastapi import WebSocketDisconnect
+
+    plugin = plugin_module.LocalCodingAgentsPlugin(None, {})
+    plugin.allowed_sessions = {"qq:dm:1"}
+    panel = plugin.panel = plugin_module.TaskPanel(plugin, tmp_path / "stream")
+    record = dict(
+        id="abc",
+        sid="qq:dm:1",
+        agent="codex",
+        created=1,
+        status="running",
+        workspace="/work",
+        requested_workspace="",
+        new_session=False,
+        instruction="x" * 1000,
+        output="你好",
+        offset=2,
+        result="private",
+        truncated=False,
+    )
+    panel.records.extend([record, dict(record, id="other", sid="qq:dm:2")])
+
+    def verify(token, state):
+        if token != state.valid:
+            raise HTTPException(401)
+
+    monkeypatch.setitem(
+        sys.modules, "webui.utils", SimpleNamespace(verify_session_token=verify)
+    )
+
+    class Socket:
+        headers = {"origin": "https://host"}
+        url = SimpleNamespace(scheme="wss", netloc="host")
+        cookies = {"kira_token": "bad"}
+        app = SimpleNamespace(state=SimpleNamespace(valid="good"))
+        accepted = False
+        incoming = asyncio.Queue()
+        outgoing = asyncio.Queue()
+
+        async def accept(self):
+            self.accepted = True
+
+        async def close(self, code):
+            self.code = code
+
+        async def receive_text(self):
+            value = await self.incoming.get()
+            if value is None:
+                raise WebSocketDisconnect()
+            return value
+
+        async def send_json(self, data):
+            self.outgoing.put_nowait(data)
+
+        async def read(self):
+            return await asyncio.wait_for(self.outgoing.get(), 1)
+
+    ws = Socket()
+    await plugin.task_stream(ws)
+    assert not ws.accepted and ws.code == 1008
+    ws.cookies["kira_token"] = "good"
+    ws.headers["origin"] = "https://foreign"
+    await plugin.task_stream(ws)
+    assert not ws.accepted
+    ws.headers["origin"] = "https://host"
+    worker = asyncio.create_task(plugin.task_stream(ws))
+    initial = await ws.read()
+    assert initial["snapshot"] and len(initial["tasks"]) == 1
+    assert initial["tasks"][0]["instruction"] == "x" * 160
+    assert "private" not in str(initial) and "output" not in str(initial)
+    ws.incoming.put_nowait("other")
+    assert await ws.read() == {"missing": "other"}
+    ws.incoming.put_nowait("abc")
+    first = (await ws.read())["detail"]
+    assert first["output"] == "你好" and first["instruction"] == record["instruction"]
+    record.update(output="你好🌧", offset=3)
+    panel.notify("abc")
+    delta = await ws.read()
+    assert list(delta) == ["detail"] and delta["detail"]["output"] == "🌧"
+    assert "instruction" not in delta["detail"] and "result" not in delta["detail"]
+    record["status"] = "completed"
+    await panel.save(record)
+    assert (await ws.read())["tasks"][0]["status"] == "completed"
+    panel.records.remove(record)
+    panel.notify()
+    assert (await ws.read())["removed"] == ["abc"]
+    ws.incoming.put_nowait(None)
+    await asyncio.wait_for(worker, 1)
+    assert not panel.listeners
+    worker = asyncio.create_task(plugin.task_stream(ws))
+    await ws.read()
+    await panel.close()
+    await asyncio.wait_for(worker, 1)
+    assert ws.code == 1012 and not panel.listeners

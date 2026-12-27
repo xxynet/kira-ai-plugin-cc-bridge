@@ -13,6 +13,7 @@ from core.chat.session import Session
 from fastapi import HTTPException
 
 from .dashboard import TaskPanel
+from .task_stream import stream_tasks
 
 
 WORKSPACE = {
@@ -272,6 +273,12 @@ class LocalCodingAgentsPlugin(BasePlugin):
         if self.panel is None or self.panel.closing:
             raise HTTPException(503, "CC Bridge unavailable")
         return self.panel
+
+    # Host WS auth only reads bearer headers or query tokens. Validate the
+    # iframe's HttpOnly session cookie and origin before accepting instead.
+    @register.ws("/tasks", auth=False)
+    async def task_stream(self, ws):
+        await stream_tasks(ws, self)
 
     @register.api("GET", "/tasks")
     async def task_list(self):
