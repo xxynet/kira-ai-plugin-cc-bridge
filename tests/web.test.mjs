@@ -9,6 +9,7 @@ test('page translations exist and rendering uses textContent',async()=>{
  for(const [,key] of html.matchAll(/data-i18n="([^"]+)"/g)) assert.ok(messages.en[key] && messages.zh[key]);
  const js=await readFile(new URL('../web/js/app.js',import.meta.url),'utf8');
  assert.ok(!js.includes('innerHTML'));
+ assert.doesNotMatch(html, /<select\b/i);
 });
 test('API uses host session cookie and preserves exact plugin route',async()=>{
  globalThis.location={href:'https://host/',protocol:'https:',pathname:'/page/plugin/kira-ai-plugin-cc-bridge/dashboard/'};
@@ -45,6 +46,7 @@ function installPageFixture() {
    this.children.push(node);
   }
   replaceChildren(...children){this.children=children;}
+  focus(){}
   setAttribute(){}
   showModal(){this.open=true;}
  }
@@ -67,10 +69,11 @@ test('session picker filters tasks and updates the queue action',async()=>{
  try {
   await import('../web/js/app.js?picker'); get.snapshot(tasks);
   await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(get('sessions').children.length,3);
+  assert.equal(get('sessions-menu').children.length,3);
   for(const [sid,label] of [['chat:0','queue'],['chat:1','submit'],['','submit']]){
-   get('sessions').value=sid;
-   get('sessions').onchange();
+   get('sessions-menu').hidePopover=()=>{};
+   get('sessions').focus=()=>{};
+   get('sessions-menu').children.find(item=>item.value===sid).onclick();
    assert.equal(get('session').value,sid);
    assert.equal(get('history').children.length,sid?1:2);
    assert.equal(get('submit-label').textContent,messages.en[label]);
@@ -85,7 +88,7 @@ test('session changes isolate drafts and Enter in the session field cannot submi
  try {
   await import('../web/js/app.js?drafts'); get.snapshot([],['A','B']);
   get('session').value='A'; get('session').oninput();
-  get('agent').value='claude'; get('workspace').value='backend'; get('new-session').checked=true;
+  get('agent').value='claude'; get('workspace').value='backend'; get('new-session').onclick();
   get('prompt').value='draft A';
   get('sessions').value='B'; get('sessions').onchange();
   assert.equal(get('prompt').value,'');
@@ -94,7 +97,7 @@ test('session changes isolate drafts and Enter in the session field cannot submi
   get('session').value='A'; get('session').oninput();
   assert.equal(get('prompt').value,'draft A');
   assert.equal(get('agent').value,'claude'); assert.equal(get('workspace').value,'backend');
-  assert.equal(get('new-session').checked,true);
+  assert.equal(get('new-session').dataset.pending,'true');
   let prevented=false;
   get('session').onkeydown({key:'Enter',preventDefault(){prevented=true;}});
   assert.equal(prevented,true);
@@ -229,10 +232,13 @@ test('history restores project and agent, submit starts a fresh conversation onc
   assert.equal(get('submit-label').textContent,messages.en.queue);
   get('workspace').value='another'; get('workspace').oninput();
   assert.equal(get('submit-label').textContent,messages.en.submit);
-  get('new-session').checked=true; get('prompt').value='go';
+  get('new-session').onclick(); get('prompt').value='go';
   await get('compose').onsubmit({preventDefault(){}});
   assert.deepEqual(payload,{sid:task.sid,agent:'claude',workspace:'another',instruction:'go',queue:true,new_session:true});
-  assert.equal(get('new-session').checked,false);
+  assert.equal(get('new-session').dataset.pending,'false');
+  get('prompt').value='more';
+  await get('compose').onsubmit({preventDefault(){}});
+  assert.equal(payload.new_session,false);
  }finally{globalThis.setTimeout=timer;}
 });
 
@@ -242,13 +248,13 @@ test('task events maintain wildcard session choices and preserve full instructio
  get.snapshot([],[]);
  const task={id:'new',sid:'B',agent:'codex',status:'queued',instruction:'preview',created:1};
  get.socket.push({type:'task',task});
- assert.deepEqual(get('sessions').children.map(o=>o.value),['','B']);
+ assert.deepEqual(get('sessions-menu').children.map(o=>o.value),['','B']);
  get('history').children[0].onclick();
  get.socket.push({type:'detail',detail:{...task,instruction:'full',messages:[]}});
  get.socket.push({type:'task',task:{...task,status:'running'}});
  assert.equal(get('instruction').textContent,'full');
  get.socket.push({type:'removed',id:task.id});
- assert.equal(get('sessions').children.length,1);
+ assert.equal(get('sessions-menu').children.length,1);
  assert.equal(get('detail').hidden,true);
 });
 
@@ -289,4 +295,23 @@ test('stream preserves existing output nodes and skips unrelated detail renders'
  assert.equal(output.firstChild,second);
  push(7,[{seq:7,content:'new window'}]);
  assert.equal(output.textContent,'new window');
+});
+
+test('chat combines turns, separates resets and protects archived conversations',async()=>{
+ const get=installPageFixture();
+ await import('../web/js/app.js?conversations');
+ const tasks=['hello','directory','111','fresh','more'].map((instruction,i)=>({
+  id:String(i),created:i+1,agent:'codex',sid:'chat:1',workspace:'a',instruction,
+  status:'completed',new_session:i===3,
+ }));
+ get.snapshot([...tasks].reverse());
+ assert.equal(get('history').children.length,2);
+ get('history').children[1].onclick();
+ get.socket.push({type:'detail',detail:{...tasks[2],messages:[],turns:tasks.slice(0,2)}});
+ assert.equal(get('turns').children.length,2);
+ assert.equal(get('submit').disabled,true);
+ get('history').children[0].onclick();
+ get.socket.push({type:'detail',detail:{...tasks[4],messages:[],turns:[tasks[3]]}});
+ assert.equal(get('turns').children.length,1);
+ assert.equal(get('submit').disabled,false);
 });

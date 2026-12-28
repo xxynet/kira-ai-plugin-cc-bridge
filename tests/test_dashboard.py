@@ -843,3 +843,29 @@ async def test_restart_and_previews_skip_message_history(setup, monkeypatch):
     assert preview["instruction"] == "x" * 160
     assert not any("FROM MESSAGES" in sql.upper() for sql in statements)
     assert reloaded.store.detail(preview["id"])["messages"][0]["content"] == "x" * 400
+
+
+@pytest.mark.asyncio
+async def test_conversation_history_boundaries(setup):
+    _, panel = setup
+    for prompt, project, fresh in [
+        ("hello", "a", False),
+        ("other", "b", False),
+        ("directory", "a", False),
+        ("111", "a", False),
+        ("fresh", "a", True),
+        ("more", "a", False),
+    ]:
+        await panel.submit(
+            "chat:1", "codex", prompt, workspace=project, new_session=fresh
+        )
+        await finished(panel)
+    records = history(panel)
+    prior = panel.store.previous_turns(records[3])
+    assert [row["instruction"] for row in prior] == ["hello", "directory"]
+    assert prior[0]["reply"].strip() == "hello"
+    assert panel.store.previous_turns(records[4]) == []
+    assert [r["instruction"] for r in panel.store.previous_turns(records[5])] == [
+        "fresh"
+    ]
+    assert panel.store.summaries()[1]["new_session"]

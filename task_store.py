@@ -46,7 +46,7 @@ class TaskStore:
                 dict(row)
                 for row in db.execute(
                     """
-                SELECT id,sid,agent,workspace,requested_workspace,created,status,
+                SELECT id,sid,agent,workspace,requested_workspace,created,status,new_session,
                        substr(instruction,1,?) AS instruction
                 FROM tasks ORDER BY seq DESC""",
                     (PREVIEW_LIMIT,),
@@ -71,6 +71,38 @@ class TaskStore:
                 )
             ]
             return record
+
+    def previous_turns(self, record):
+        """Read earlier turns up to the nearest explicit conversation boundary."""
+        if record.get("new_session"):
+            return []
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute(
+                """
+                SELECT instruction,created,status,new_session,
+                    (SELECT content FROM messages WHERE task_id=t.id
+                     ORDER BY seq DESC LIMIT 1) AS reply,
+                    (SELECT clipped FROM messages WHERE task_id=t.id
+                     ORDER BY seq DESC LIMIT 1) AS clipped
+                FROM tasks t WHERE sid=? AND workspace=? AND agent=?
+                    AND seq < (SELECT seq FROM tasks WHERE id=?)
+                ORDER BY seq DESC
+            """,
+                (record["sid"], record["workspace"], record["agent"], record["id"]),
+            )
+            turns = []
+            for row in rows:
+                if row["new_session"] and row["status"] not in (
+                    "completed",
+                    "running",
+                    "queued",
+                ):
+                    continue
+                turns.append(dict(row))
+                if row["new_session"]:
+                    break
+            return turns[::-1]
 
     def recent(self, sid):
         with closing(sqlite3.connect(self.path)) as db:

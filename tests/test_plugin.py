@@ -335,3 +335,38 @@ async def test_chat_and_status_share_final_message_cap(plugin_module, tmp_path):
     assert len(text) == 1000 and text.endswith("[truncated]")
     assert notices[0].endswith(text) and "progress" not in notices[0]
     assert plugin.panel.store.detail("one")["messages"][-1]["content"] == "🌧" * 1200
+
+
+@pytest.mark.asyncio
+async def test_dashboard_sessions(plugin_module):
+    from unittest.mock import AsyncMock
+    from types import SimpleNamespace
+    from importlib import import_module
+
+    stream = import_module(".task_stream", plugin_module.__package__)
+    ctx = SimpleNamespace(
+        session_mgr=SimpleNamespace(
+            get_sessions=AsyncMock(
+                return_value=[
+                    SimpleNamespace(sid="qq:dm:1"),
+                    SimpleNamespace(sid="invalid"),
+                ]
+            )
+        ),
+        message_history=SimpleNamespace(
+            list_sessions=AsyncMock(
+                return_value=[
+                    SimpleNamespace(session_id="qq:dm:1"),
+                    SimpleNamespace(session_id="qq:gm:2"),
+                ]
+            )
+        ),
+    )
+    plugin = plugin_module.LocalCodingAgentsPlugin(ctx, {})
+    plugin.allowed_sessions = {"*", "qq:dm:3"}
+    assert await stream.dashboard_sessions(plugin) == ["qq:dm:1", "qq:dm:3", "qq:gm:2"]
+    ctx.session_mgr.get_sessions.assert_awaited_once_with(include_content=False)
+    plugin.allowed_sessions = {"qq:dm:1"}
+    assert await stream.dashboard_sessions(plugin) == ["qq:dm:1"]
+    plugin.allowed_sessions.clear()
+    assert await stream.dashboard_sessions(plugin) == []

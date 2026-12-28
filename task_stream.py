@@ -8,6 +8,27 @@ from fastapi import HTTPException, WebSocketDisconnect
 from .task_messages import PREVIEW_LIMIT
 
 
+async def dashboard_sessions(plugin):
+    allowed = plugin.allowed_sessions
+    if "*" not in allowed:
+        return sorted(allowed)
+
+    ids = allowed - {"*"}
+    try:
+        records = await plugin.ctx.session_mgr.get_sessions(include_content=False)
+        ids.update(row.sid for row in records if len(row.sid.split(":", 2)) == 3)
+    except Exception:
+        plugin.log.exception("Failed to list KiraAI sessions")
+    try:
+        history = await plugin.ctx.message_history.list_sessions()
+        ids.update(
+            row.session_id for row in history if len(row.session_id.split(":", 2)) == 3
+        )
+    except Exception:
+        plugin.log.exception("Failed to list KiraAI message history sessions")
+    return sorted(sid for sid in ids if plugin._session_is_allowed(sid))
+
+
 def task_data(record, *, detail=False):
     return {
         **{
@@ -22,6 +43,7 @@ def task_data(record, *, detail=False):
                 "status",
             )
         },
+        "new_session": bool(record.get("new_session")),
         **{k: record[k] for k in ("failure", "exit_code") if k in record},
         "instruction": record["instruction"]
         if detail
@@ -94,6 +116,9 @@ async def stream_tasks(ws, plugin):
                         selected = None
                         continue
                     detail = task_data(record, detail=True)
+                    detail["turns"] = await asyncio.to_thread(
+                        panel.store.previous_turns, record
+                    )
                     messages = detail["messages"] = record["messages"]
                     detail["first_seq"] = messages[0]["seq"] if messages else 1
                     enqueue({"type": "detail", "detail": detail})
@@ -102,17 +127,14 @@ async def stream_tasks(ws, plugin):
 
     reader = None
     try:
+        sessions = await dashboard_sessions(plugin)
         async with panel.store_lock:
             tasks = await asyncio.to_thread(panel.store.summaries)
             enqueue(
                 {
                     "type": "snapshot",
                     "tasks": [r for r in tasks if plugin._session_is_allowed(r["sid"])],
-                    "sessions": sorted(
-                        s
-                        for s in plugin.allowed_sessions
-                        if s != "*" and plugin._session_is_allowed(s)
-                    ),
+                    "sessions": sessions,
                     "allow_custom_workspace": plugin.custom_workspaces,
                 }
             )

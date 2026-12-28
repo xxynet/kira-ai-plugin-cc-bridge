@@ -12,23 +12,29 @@
     <h1>CC Bridge</h1>
     <span class="subtitle" data-i18n="dashboard"></span>
     <span id="connection" role="status"></span>
-    <label class="picker">
+    <div class="picker">
       <svg><use href="./icons.svg#globe"/></svg>
-      <select id="language"><option value="zh">中文</option><option value="en">English</option></select>
+      <button type="button" id="language" aria-haspopup="listbox" aria-expanded="false" aria-controls="language-menu"></button>
       <svg><use href="./icons.svg#down"/></svg>
-    </label>
+    </div>
+    <div id="language-menu" class="choices" role="listbox" popover></div>
   </header>
 
   <main>
     <aside>
+      <button type="button" class="button" id="new-session">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+        <span data-i18n="newSession"></span>
+      </button>
       <label for="session" class="caption" data-i18n="sessions"></label>
       <div class="session-field">
         <svg><use href="./icons.svg#chat"/></svg>
         <input id="session" form="compose" required type="search" maxlength="512" autocomplete="off" spellcheck="false">
-        <label class="session-picker">
+        <div class="session-picker">
           <svg><use href="./icons.svg#down"/></svg>
-          <select id="sessions"></select>
-        </label>
+          <button type="button" id="sessions" aria-haspopup="listbox" aria-expanded="false" aria-controls="sessions-menu"></button>
+        </div>
+        <div id="sessions-menu" class="choices" role="listbox" popover></div>
       </div>
       <h2 class="caption"><svg><use href="./icons.svg#history"/></svg><span data-i18n="history"></span><span id="count"></span></h2>
       <nav id="history"></nav>
@@ -52,12 +58,14 @@
               <svg><use href="./icons.svg#stop"/></svg><span data-i18n="stop"></span>
             </button>
           </div>
+          <p id="archived" data-i18n="archived" hidden></p>
           <p id="task-workspace" dir="auto"></p>
-          <h2 id="instruction" tabindex="0"></h2>
+          <div id="turns"></div>
+          <p id="instruction" class="bubble user" tabindex="0" dir="auto"></p>
           <p id="failure" role="alert" hidden></p>
           <section>
             <h3><svg><use href="./icons.svg#terminal"/></svg><span data-i18n="output"></span><small id="truncated" data-i18n="truncated" hidden></small></h3>
-            <pre id="output" tabindex="0" aria-live="polite"></pre>
+            <pre id="output" class="bubble assistant" dir="auto" tabindex="0" aria-live="polite"></pre>
           </section>
         </article>
       </div>
@@ -67,15 +75,15 @@
         <form id="compose">
           <div class="project-row">
             <input id="workspace" type="text" autocomplete="off" spellcheck="false">
-            <label><input type="checkbox" id="new-session"><span data-i18n="newSession"></span></label>
           </div>
           <textarea id="prompt" maxlength="16000" required></textarea>
           <div class="tools">
-            <label class="picker">
+            <div class="picker">
               <svg><use href="./icons.svg#cpu"/></svg>
-              <select id="agent"><option value="codex">Codex</option><option value="claude">Claude Code</option></select>
+              <button type="button" id="agent" aria-haspopup="listbox" aria-expanded="false" aria-controls="agent-menu"></button>
               <svg><use href="./icons.svg#down"/></svg>
-            </label>
+            </div>
+            <div id="agent-menu" class="choices" role="listbox" popover></div>
             <kbd>Ctrl / ⌘ + Enter</kbd>
             <button class="button primary" id="submit" type="submit">
               <span id="submit-label"></span><svg><use href="./icons.svg#send"/></svg>

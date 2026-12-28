@@ -1,3 +1,5 @@
+import {conversations, renderTurns} from './conversations.js';
+import {picker} from './picker.js';
 import {api, watchTasks} from './api.js';
 import {messages} from './i18n.js';
 
@@ -6,12 +8,16 @@ const bridge = globalThis.PluginPageContext;
 let lang = navigator.language.startsWith('zh') ? 'zh' : 'en';
 let selected = null, detail = null, generation = 0;
 let busy = false, connected = null, tasks = [], sessions = [];
-let historyKey, sessionKey;
+let historyKey, sessionKey, archived = false;
 const drafts = new Map();
 let draftSession = '';
 const t = key => messages[lang][key] || key;
 const active = task => task.status === 'queued' || task.status === 'running';
 const agentName = agent => agent === 'claude' ? 'Claude Code' : 'Codex';
+
+const language = picker($('language'), $('language-menu'), [['zh', '中文'], ['en', 'English']]);
+const agentPicker = picker($('agent'), $('agent-menu'), [['codex', 'Codex'], ['claude', 'Claude Code']]);
+const sessionPicker = picker($('sessions'), $('sessions-menu'), [], false);
 
 function formatDate(epoch, full = false) {
   return new Date(epoch * 1000).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-GB', {
@@ -22,16 +28,18 @@ function formatDate(epoch, full = false) {
 
 function translate() {
   document.documentElement.lang = lang;
-  $('language').value = lang;
+  language.set(lang);
   document.querySelectorAll('[data-i18n]').forEach(el => {el.textContent = t(el.dataset.i18n);});
   for (const id of ['language', 'session', 'sessions', 'prompt', 'agent', 'history', 'workspace']) {
     $(id).setAttribute('aria-label', t(id));
+    if (['language', 'sessions', 'agent'].includes(id)) $(id + '-menu').setAttribute('aria-label', t(id));
   }
   $('session').placeholder = t('session');
   $('workspace').placeholder = t('workspace');
   $('prompt').placeholder = t('prompt');
   renderList();
   renderDetail();
+  if (detail) renderTurns($('turns'), detail.turns || [], t, formatDate);
 }
 
 function renderList() {
@@ -44,26 +52,26 @@ function renderList() {
   const optionsKey = JSON.stringify([lang, options]);
   if (optionsKey !== sessionKey) {
     sessionKey = optionsKey;
-    $('sessions').replaceChildren(...['', ...options].map(value => {
-      const option = document.createElement('option');
-      option.value = value;
-      option.textContent = value || t('allSessions');
-      return option;
-    }));
+    sessionPicker.options(['', ...options].map(value => [value, value || t('allSessions')]));
   }
-  $('sessions').value = sid;
+  sessionPicker.set(sid);
 
   // Keep keyboard focus and scroll position stable during updates.
   const key = JSON.stringify([lang, sid, selected, visible.map(r => [r.id, r.status])]);
   if (key === historyKey) return;
   historyKey = key;
-  $('count').textContent = visible.length;
+  const groups = conversations(visible);
+  archived = groups.some(group => group.ids.has(selected) && group.archived);
+  $('archived').hidden = !archived;
+  updateSubmit();
+  $('count').textContent = groups.length;
   $('no-history').hidden = visible.length > 0;
-  $('history').replaceChildren(...visible.map(r => {
+  $('history').replaceChildren(...groups.map(group => {
+    const r = group.last;
     const button = document.createElement('button');
     button.type = 'button';
-    button.setAttribute('aria-pressed', String(r.id === selected));
-    if (r.id === selected) button.id = 'selected-task';
+    button.setAttribute('aria-pressed', String(group.ids.has(selected)));
+    if (group.ids.has(selected)) button.id = 'selected-task';
     const status = document.createElement('span');
     status.className = 'state';
     status.dataset.status = r.status;
@@ -71,7 +79,7 @@ function renderList() {
     const time = document.createElement('time');
     time.textContent = formatDate(r.created);
     const title = document.createElement('strong');
-    title.textContent = r.instruction;
+    title.textContent = group.first.instruction;
     const source = document.createElement('small');
     source.textContent = agentName(r.agent) + (sid ? '' : '  ·  ' + r.sid);
     if (r.workspace) {
@@ -85,6 +93,23 @@ function renderList() {
     return button;
   }));
 }
+
+function updateSubmit() {
+  $('submit').disabled = busy || archived;
+}
+
+let fresh = false;
+function setFresh(value) {
+  fresh = value;
+  $('new-session').dataset.pending = String(value);
+}
+
+$('new-session').onclick = () => {
+  setFresh(true);
+  $('error').textContent = '';
+  select(null);
+  $(draftSession ? 'prompt' : 'session').focus();
+};
 
 function renderDetail() {
   $('detail').hidden = !detail;
@@ -112,7 +137,14 @@ function renderDetail() {
   if (!r.lastSeq) $('output').textContent = t(active(r) ? 'waiting' : 'noOutput');
 }
 
+function scrollLatest() {
+  const reader = $('reader');
+  reader.scrollTop = reader.scrollHeight;
+}
+
 function appendOutput(firstSeq, messages) {
+  const reader = $('reader');
+  const follow = reader.scrollHeight - reader.scrollTop - reader.clientHeight < 64;
   const output = $('output');
   // Each message occupies one text node, including its leading newline.
   if (firstSeq > 1) $('truncated').hidden = false;
@@ -132,11 +164,12 @@ function appendOutput(firstSeq, messages) {
     if (message.clipped) $('truncated').hidden = false;
     detail.lastSeq = message.seq;
   }
+  if (follow) scrollLatest();
 }
 
 function draft() {
   return {instruction: $('prompt').value, agent: $('agent').value || 'codex',
-    workspace: $('workspace').hidden ? '' : $('workspace').value.trim(), new_session: !!$('new-session').checked};
+    workspace: $('workspace').hidden ? '' : $('workspace').value.trim(), new_session: fresh};
 }
 
 function switchSession(value, id = null, task = null) {
@@ -148,14 +181,14 @@ function switchSession(value, id = null, task = null) {
     draftSession = sid;
     const saved = drafts.get(sid);
     $('prompt').value = saved?.instruction || '';
-    $('agent').value = saved?.agent || 'codex';
+    agentPicker.set(saved?.agent || 'codex');
     $('workspace').value = saved?.workspace || '';
-    $('new-session').checked = !!saved?.new_session;
+    setFresh(saved?.new_session ?? (fresh && !previous.instruction));
   }
+  if (task) setFresh(false);
   if (task && !$('prompt').value) {
-    $('agent').value = task.agent;
+    agentPicker.set(task.agent);
     $('workspace').value = $('workspace').hidden ? '' : (task.requested_workspace || '');
-    $('new-session').checked = false;
   }
   $('session').value = value;
   select(id);
@@ -192,6 +225,9 @@ function update(data) {
       const index = tasks.findIndex(r => r.id === task.id);
       if (index < 0) tasks.unshift(task);
       else tasks[index] = task;
+      if (detail?.turns?.length && task.id !== selected && task.sid === detail.sid &&
+          task.agent === detail.agent && task.workspace === detail.workspace &&
+          task.created < detail.created && !active(task)) subscribe(selected);
       if (detail?.id === task.id) {
         Object.assign(detail, task, {instruction: detail.instruction});
         renderDetail();
@@ -209,9 +245,11 @@ function update(data) {
       if (data.detail.id !== selected) return;
       const {messages, ...task} = data.detail;
       detail = {...task, lastSeq: 0};
+      renderTurns($('turns'), task.turns || [], t, formatDate);
       $('truncated').hidden = true;
       appendOutput(task.first_seq, messages);
       renderDetail();
+      scrollLatest();
       return;
     }
     case 'messages':
@@ -229,6 +267,10 @@ $('session').oninput = () => switchSession($('session').value);
 $('sessions').onchange = () => switchSession($('sessions').value);
 $('workspace').oninput = renderList;
 $('workspace').onkeydown = $('session').onkeydown = e => {
+  if (e.key === 'ArrowDown' && e.target === $('session') && !e.isComposing) {
+    e.preventDefault();
+    sessionPicker.open();
+  }
   if (e.key === 'Enter' && !e.isComposing) e.preventDefault();
 };
 $('language').onchange = () => { lang = $('language').value; translate(); };
@@ -240,7 +282,7 @@ $('prompt').onkeydown = e => {
 };
 $('compose').onsubmit = async e => {
   e.preventDefault();
-  if (busy) return;
+  if (busy || archived) return;
   $('error').textContent = '';
   const submittedGeneration = generation;
   const sid = $('session').value.trim();
@@ -249,13 +291,13 @@ $('compose').onsubmit = async e => {
     return;
   }
   const submitted = draft();
-  busy = $('submit').disabled = true;
+  busy = $('submit').disabled = $('new-session').disabled = true;
   try {
     const r = await api('/tasks', {sid, ...submitted, queue: true});
     if (draftSession === sid && JSON.stringify(draft()) === JSON.stringify(submitted)) {
       $('prompt').value = '';
-      $('new-session').checked = false;
     }
+    if (submittedGeneration === generation) setFresh(false);
     if (JSON.stringify(drafts.get(sid)) === JSON.stringify(submitted)) drafts.delete(sid);
     if (submittedGeneration === generation) {
       select(r.id);
@@ -263,7 +305,8 @@ $('compose').onsubmit = async e => {
   } catch (err) {
     $('error').textContent = t(err.status === 400 ? 'invalidTask' : 'error');
   } finally {
-    busy = $('submit').disabled = false;
+    busy = $('new-session').disabled = false;
+    updateSubmit();
   }
 };
 const interrupt = $('interrupt');
