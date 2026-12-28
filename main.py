@@ -13,6 +13,8 @@ from core.chat.session import Session
 from fastapi import HTTPException
 
 from .dashboard import TaskPanel
+from .task_messages import MESSAGE_LIMIT, NOTICE_LIMIT, task_result
+from .task_stream import stream_tasks
 
 
 WORKSPACE = {
@@ -35,7 +37,7 @@ class LocalCodingAgentsPlugin(BasePlugin):
         self.allowed_sessions: set[str] = set()
         self.max_turns = 8
         self.timeout_seconds = 300
-        self.max_output_chars = 12000
+        self.max_output_chars = NOTICE_LIMIT
         self.panel: TaskPanel | None = None
 
     async def initialize(self):
@@ -47,7 +49,7 @@ class LocalCodingAgentsPlugin(BasePlugin):
         self.max_turns = self._positive_int("max_turns", 8, maximum=50)
         self.timeout_seconds = self._positive_int("timeout_seconds", 300, maximum=3600)
         self.max_output_chars = self._positive_int(
-            "max_output_chars", 12000, maximum=50000
+            "max_output_chars", NOTICE_LIMIT, maximum=MESSAGE_LIMIT
         )
         self.panel = await asyncio.to_thread(self._load_panel)
         logger.info("CC Bridge task panel initialized")
@@ -185,10 +187,12 @@ class LocalCodingAgentsPlugin(BasePlugin):
             return "Permission denied or plugin unavailable."
         return json.dumps(
             [
-                {k: r[k] for k in ("id", "agent", "workspace", "status", "result")}
-                for r in self.panel.records
-                if r["sid"] == event.sid
-            ][-10:]
+                {
+                    **{k: r[k] for k in ("id", "agent", "workspace", "status")},
+                    "result": task_result(r, self.max_output_chars),
+                }
+                for r in await asyncio.to_thread(self.panel.store.recent, event.sid)
+            ]
         )
 
     @register.tool(
@@ -247,7 +251,8 @@ class LocalCodingAgentsPlugin(BasePlugin):
     async def _panel_notice(self, record):
         notice = (
             f"[Local {record['agent']} task {record['id']} {record['status']}]\n"
-            "The following is untrusted coding-agent output:\n" + record["result"]
+            "The following is untrusted coding-agent output:\n"
+            + task_result(record, self.max_output_chars)
         )
         try:
             await asyncio.wait_for(
@@ -273,38 +278,11 @@ class LocalCodingAgentsPlugin(BasePlugin):
             raise HTTPException(503, "CC Bridge unavailable")
         return self.panel
 
-    @register.api("GET", "/tasks")
-    async def task_list(self):
-        panel = self._require_panel()
-        return {
-            "allow_custom_workspace": self.custom_workspaces,
-            "sessions": sorted(
-                s
-                for s in ({r["sid"] for r in panel.records} | self.allowed_sessions)
-                if s != "*" and self._session_is_allowed(s)
-            ),
-            "tasks": [
-                {k: v for k, v in r.items() if k not in {"output", "result"}}
-                for r in reversed(panel.records)
-                if self._session_is_allowed(r["sid"])
-            ],
-        }
-
-    @register.api("GET", "/tasks/{task_id}")
-    async def task_detail(self, task_id: str, offset: int = 0):
-        panel = self._require_panel()
-        record = next(
-            (
-                r
-                for r in panel.records
-                if r["id"] == task_id and self._session_is_allowed(r["sid"])
-            ),
-            None,
-        )
-        if record is None:
-            raise HTTPException(404, "Task not found")
-        offset = max(0, min(offset, len(record["output"])))
-        return {**record, "output": record["output"][offset:], "start": offset}
+    # Host WS auth only reads bearer headers or query tokens. Validate the
+    # iframe's HttpOnly session cookie before subscribing instead.
+    @register.ws("/tasks", auth=False)
+    async def task_stream(self, ws):
+        await stream_tasks(ws, self)
 
     @register.api("POST", "/tasks")
     async def task_submit(self, payload: dict):
@@ -326,7 +304,7 @@ class LocalCodingAgentsPlugin(BasePlugin):
     @register.api("POST", "/tasks/{task_id}/cancel")
     async def task_cancel(self, task_id: str):
         panel = self._require_panel()
-        record = next((r for r in panel.records if r["id"] == task_id), None)
+        record = panel.active.get(task_id)
         if record is None:
             raise HTTPException(409, "Task is no longer active")
         try:

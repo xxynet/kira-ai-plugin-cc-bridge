@@ -1,10 +1,10 @@
-import {api} from './api.js';
+import {api, watchTasks} from './api.js';
 import {messages} from './i18n.js';
 
 const $ = id => document.getElementById(id);
 const bridge = globalThis.PluginPageContext;
 let lang = navigator.language.startsWith('zh') ? 'zh' : 'en';
-let selected = null, detail = null, output = '', cursor = 0, generation = 0;
+let selected = null, detail = null, generation = 0;
 let busy = false, connected = null, tasks = [], sessions = [];
 let historyKey, sessionKey;
 const drafts = new Map();
@@ -40,10 +40,11 @@ function renderList() {
   const sid = $('session').value.trim();
   const visible = tasks.filter(r => !sid || r.sid === sid);
   $('submit-label').textContent = t(sid && visible.some(r => active(r) && [r.requested_workspace || '', r.workspace].includes($('workspace').value.trim())) ? 'queue' : 'submit');
-  const optionsKey = JSON.stringify([lang, sessions]);
+  const options = [...new Set([...sessions, ...tasks.map(r => r.sid)])].sort();
+  const optionsKey = JSON.stringify([lang, options]);
   if (optionsKey !== sessionKey) {
     sessionKey = optionsKey;
-    $('sessions').replaceChildren(...['', ...sessions].map(value => {
+    $('sessions').replaceChildren(...['', ...options].map(value => {
       const option = document.createElement('option');
       option.value = value;
       option.textContent = value || t('allSessions');
@@ -52,7 +53,7 @@ function renderList() {
   }
   $('sessions').value = sid;
 
-  // Keep keyboard focus and scroll position stable between polls.
+  // Keep keyboard focus and scroll position stable during updates.
   const key = JSON.stringify([lang, sid, selected, visible.map(r => [r.id, r.status])]);
   if (key === historyKey) return;
   historyKey = key;
@@ -70,7 +71,7 @@ function renderList() {
     const time = document.createElement('time');
     time.textContent = formatDate(r.created);
     const title = document.createElement('strong');
-    title.textContent = r.instruction.slice(0, 160);
+    title.textContent = r.instruction;
     const source = document.createElement('small');
     source.textContent = agentName(r.agent) + (sid ? '' : '  ·  ' + r.sid);
     if (r.workspace) {
@@ -107,10 +108,30 @@ function renderDetail() {
     $('failure').textContent = t(r.failure) +
       (Number.isInteger(r.exit_code) ? ' (' + t('exitCode') + ' ' + r.exit_code + ')' : '');
   }
-  $('truncated').hidden = !r.truncated;
-  const text = output || t(active(r) ? 'waiting' : 'noOutput');
   if ($('instruction').textContent !== r.instruction) $('instruction').textContent = r.instruction;
-  if ($('output').textContent !== text) $('output').textContent = text;
+  if (!r.lastSeq) $('output').textContent = t(active(r) ? 'waiting' : 'noOutput');
+}
+
+function appendOutput(firstSeq, messages) {
+  const output = $('output');
+  // Each message occupies one text node, including its leading newline.
+  if (firstSeq > 1) $('truncated').hidden = false;
+  if (detail.lastSeq && firstSeq > detail.first_seq) {
+    while (output.firstChild && detail.first_seq < firstSeq) {
+      output.firstChild.remove();
+      detail.first_seq++;
+    }
+    if (output.firstChild) output.firstChild.deleteData(0, 1);
+    else detail.lastSeq = 0;
+  }
+  detail.first_seq = firstSeq;
+  for (const message of messages) {
+    if (message.seq <= detail.lastSeq) continue;
+    if (!detail.lastSeq) output.replaceChildren();
+    output.append((detail.lastSeq ? '\n' : '') + message.content + (message.clipped ? '…' : ''));
+    if (message.clipped) $('truncated').hidden = false;
+    detail.lastSeq = message.seq;
+  }
 }
 
 function draft() {
@@ -144,8 +165,6 @@ function resetSelection(id) {
   generation++;
   selected = id;
   detail = null;
-  output = '';
-  cursor = 0;
   $('reader').scrollTop = 0;
   renderList();
   renderDetail();
@@ -154,48 +173,54 @@ function resetSelection(id) {
 
 function select(id) {
   resetSelection(id);
-  return refresh();
+  if (connected) subscribe(id);
 }
 
-async function refresh() {
-  const token = generation;
-  try {
-    const data = await api('/tasks');
-    if (token !== generation) return;
-    tasks = data.tasks;
-    sessions = data.sessions;
-    $('workspace').hidden = data.allow_custom_workspace === false;
-    if (selected && !tasks.some(r => r.id === selected)) {
-      resetSelection(null);
-    } else if (selected) {
-      const requested = cursor;
-      let r;
-      try {
-        r = await api(`/tasks/${encodeURIComponent(selected)}?offset=${requested}`);
-      } catch (error) {
-        if (token !== generation) return;
-        if (error.status !== 404) throw error;
-        tasks = tasks.filter(task => task.id !== selected);
-        resetSelection(null);
+function update(data) {
+  switch (data.type) {
+    case 'snapshot':
+      tasks = data.tasks;
+      sessions = data.sessions;
+      $('workspace').hidden = !data.allow_custom_workspace;
+      if (connected === false) $('error').textContent = '';
+      connected = true;
+      if (selected && !tasks.some(r => r.id === selected)) resetSelection(null);
+      if (selected) subscribe(selected);
+      break;
+    case 'task': {
+      const task = data.task;
+      const index = tasks.findIndex(r => r.id === task.id);
+      if (index < 0) tasks.unshift(task);
+      else tasks[index] = task;
+      if (detail?.id === task.id) {
+        Object.assign(detail, task, {instruction: detail.instruction});
+        renderDetail();
       }
-      if (r) {
-        if (token !== generation || requested !== cursor) return;
-        detail = r;
-        output += r.output;
-        cursor = r.offset;
-      }
+      break;
     }
-    if (connected === false) $('error').textContent = '';
-    connected = true;
-    renderList();
-    renderDetail();
-  } catch {
-    if (token === generation) {
-      connected = false;
-      renderList();
-      showError();
+    case 'removed':
+      tasks = tasks.filter(r => r.id !== data.id);
+      if (selected === data.id) select(null);
+      break;
+    case 'missing':
+      if (selected === data.id) select(null);
+      return;
+    case 'detail': {
+      if (data.detail.id !== selected) return;
+      const {messages, ...task} = data.detail;
+      detail = {...task, lastSeq: 0};
+      $('truncated').hidden = true;
+      appendOutput(task.first_seq, messages);
+      renderDetail();
+      return;
     }
+    case 'messages':
+      if (detail?.id === data.id) appendOutput(data.first_seq, data.messages);
+      return;
+    default:
+      return;
   }
+  renderList();
 }
 
 function showError() { $('error').textContent = t('error'); }
@@ -233,9 +258,7 @@ $('compose').onsubmit = async e => {
     }
     if (JSON.stringify(drafts.get(sid)) === JSON.stringify(submitted)) drafts.delete(sid);
     if (submittedGeneration === generation) {
-      await select(r.id);
-    } else {
-      await refresh();
+      select(r.id);
     }
   } catch (err) {
     $('error').textContent = t(err.status === 400 ? 'invalidTask' : 'error');
@@ -264,7 +287,6 @@ interrupt.onclose = async () => {
   }
   try {
     await api(`/tasks/${encodeURIComponent(target.id)}/cancel`, {});
-    await refresh();
   } catch {
     showError();
   }
@@ -275,8 +297,11 @@ function applyContext(context) {
 }
 bridge?.onContext?.(applyContext);
 applyContext(bridge?.getContext?.());
-async function poll() {
-  await refresh();
-  setTimeout(poll, 1000);
-}
-poll();
+const subscribe = watchTasks(update, authFailed => {
+  connected = false;
+  if (authFailed) {
+    $('error').dataset.i18n = 'authFailed';
+    $('error').textContent = t('authFailed');
+  }
+  renderList();
+});
