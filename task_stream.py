@@ -93,15 +93,9 @@ async def stream_tasks(ws, plugin):
             enqueue({"type": "deleted", "conversation_id": record["conversation_id"]})
             return
         key = record["id"]
-        if kind == "removed":
-            enqueue({"type": "removed", "id": key})
-        elif kind == "task":
+        if kind == "task":
             enqueue({"type": "task", "task": task_data(record)})
-        if (
-            key == selected
-            and kind != "removed"
-            and (record["messages"] or record["final_seq"])
-        ):
+        if key == selected and (record["messages"] or record["final_seq"]):
             enqueue({"type": "messages", **output(record)})
 
     async def receive():

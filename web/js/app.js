@@ -216,7 +216,7 @@ function switchSession(value, id = null, task = null) {
 function resetSelection(id) {
   generation++;
   selected = id;
-  if (!id) conversationId = null;
+  if (!id) { conversationId = null; setFresh(true); }
   detail = null;
   $('reader').scrollTop = 0;
   renderList();

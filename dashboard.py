@@ -76,22 +76,20 @@ class TaskPanel:
             )
             write = asyncio.create_task(operation)
             try:
-                removed = await asyncio.shield(write)
+                await asyncio.shield(write)
             except asyncio.CancelledError:
-                removed = await write
-                self._committed(records, rows, incremental, removed)
+                await write
+                self._committed(records, rows, incremental)
                 raise
-            self._committed(records, rows, incremental, removed)
+            self._committed(records, rows, incremental)
 
-    def _committed(self, records, rows, incremental, removed):
+    def _committed(self, records, rows, incremental):
         for record, row in zip(records, rows, strict=True):
             if row["messages"]:
                 record["saved_seq"] = row["messages"][-1]["seq"]
             if row["status"] not in ACTIVE:
                 self.active.pop(row["id"], None)
             self.notify("messages" if incremental else "task", row)
-        for key, sid in removed or ():
-            self.notify("removed", {"id": key, "sid": sid})
 
     def scope(self, record):
         agent = record["agent"]
@@ -167,14 +165,14 @@ class TaskPanel:
                 sid=sid,
                 workspace=str(root),
                 requested_workspace=workspace.strip(),
-                new_session=new_session,
+                new_session=conversation_id is None,
                 agent=agent,
                 instruction=redact(prompt),
                 status="queued",
                 created=time.time(),
                 messages=deque(),
             )
-            if not new_session:
+            if conversation_id is not None:
                 conversation_id = await asyncio.to_thread(
                     self.store.conversation, self.scope(record), conversation_id
                 )

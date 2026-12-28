@@ -178,9 +178,9 @@ async def test_workspace_and_routing(plugin_module, tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         plugin._resolve_workspace("qq:dm:1", "api")
     for tool in (plugin.run_codex, plugin.run_claude_code, plugin.append_coding_task):
-        assert {"workspace", "new_session"} <= tool.registration[1][2][
-            "properties"
-        ].keys()
+        assert {"workspace", "new_session", "conversation_id"} <= tool.registration[1][
+            2
+        ]["properties"].keys()
 
 
 @pytest.mark.asyncio
@@ -287,13 +287,10 @@ async def test_websocket_stream(plugin_module, tmp_path, monkeypatch):
     assert end["type"] == "task" and end["task"]["status"] == "completed"
     final = await ws.read()
     assert final["messages"] == [] and final["final_seq"] == 2
-    store_module = sys.modules[type(panel.store).__module__]
-    monkeypatch.setattr(store_module, "TASK_LIMIT", 2)
     await panel.save(dict(record, id="new", status="queued", messages=[], saved_seq=0))
     created = await ws.read()
     assert created["type"] == "task" and created["task"]["id"] == "new"
-    assert panel.store.detail("abc") is None
-    assert await ws.read() == {"type": "removed", "id": "abc"}
+    assert panel.store.detail("abc") is not None
     ws.incoming.put_nowait(None)
     await asyncio.wait_for(worker, 1)
     assert not panel.listeners

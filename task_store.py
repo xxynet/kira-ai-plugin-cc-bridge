@@ -4,7 +4,7 @@ import sqlite3
 import time
 from contextlib import closing
 
-from .task_messages import TASK_LIMIT, PREVIEW_LIMIT, TaskError
+from .task_messages import PREVIEW_LIMIT, TaskError
 
 
 class TaskStore:
@@ -145,7 +145,7 @@ class TaskStore:
             db.row_factory = sqlite3.Row
             rows = db.execute(
                 """
-                SELECT t.id,t.agent,t.workspace,t.status,t.reason,m.content,m.clipped
+                SELECT t.id,t.conversation_id,t.agent,t.workspace,t.status,t.reason,m.content,m.clipped
                 FROM tasks t LEFT JOIN messages m ON m.task_id=t.id AND m.type='final'
                 WHERE t.sid=? ORDER BY t.seq DESC LIMIT 10""",
                 (sid,),
@@ -160,15 +160,14 @@ class TaskStore:
             row = db.execute(
                 """SELECT conversation_id FROM sessions
                 WHERE sid=? AND workspace=? AND agent=? AND executable=?
-                  AND (? IS NULL OR conversation_id=?)
-                ORDER BY last_used DESC, rowid DESC LIMIT 1""",
-                (*scope, requested, requested),
+                  AND conversation_id=?""",
+                (*scope, requested),
             ).fetchone()
-        if requested is not None and not row:
+        if not row:
             raise ValueError(
                 "Conversation does not match this session, workspace or agent"
             )
-        return row[0] if row else None
+        return row[0]
 
     def resume(self, identity):
         with closing(sqlite3.connect(self.path)) as db:
@@ -193,26 +192,12 @@ class TaskStore:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("PRAGMA foreign_keys=ON")
             self._write_tasks(db, records)
-            removed = []
-            if any(r["status"] == "queued" for r in records):
-                removed = db.execute(
-                    """
-                    SELECT id,sid FROM tasks WHERE status NOT IN ('queued','running')
-                    ORDER BY seq LIMIT (SELECT max(count(*) - ?, 0) FROM tasks)
-                """,
-                    (TASK_LIMIT,),
-                ).fetchall()
-                db.executemany(
-                    "DELETE FROM tasks WHERE id=?", ((key,) for key, _ in removed)
-                )
             if session is not None:
                 db.execute(
                     """UPDATE sessions SET session_id=?, established=1
                     WHERE sid=? AND workspace=? AND agent=? AND executable=? AND conversation_id=?""",
                     (session[-1], *session[:-1]),
                 )
-
-        return removed
 
     @staticmethod
     def _write_tasks(db, records):

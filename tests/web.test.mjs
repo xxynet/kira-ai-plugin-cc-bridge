@@ -392,3 +392,23 @@ test('conversation deletion requires confirmation and defaults to Bridge only',a
  get.socket.push({type:'deleted',conversation_id:'b'});
  assert.equal(get('history').children.length,1);
 });
+
+test('reconnect without the selected conversation sends the draft only as a new chat',async()=>{
+ const get=installPageFixture();
+ await import('../web/js/app.js?lost-selection');
+ const a={id:'a',conversation_id:'A',sid:'chat:1',agent:'codex',workspace:'/project',
+  created:1,instruction:'one',status:'completed'};
+ get.snapshot([a]);
+ get('history').children[0].children[0].onclick();
+ get('prompt').value='draft A';
+ get.snapshot([{...a,id:'b',conversation_id:'B'}]);
+ let payload;
+ globalThis.fetch=async(url,options)=>{
+  payload=JSON.parse(options.body);
+  return {ok:true,json:async()=>({id:'c',conversation_id:'C'})};
+ };
+ await get('compose').onsubmit({preventDefault(){}});
+ assert.equal(payload.instruction,'draft A');
+ assert.equal(payload.new_session,true);
+ assert.equal(payload.conversation_id,undefined);
+});
