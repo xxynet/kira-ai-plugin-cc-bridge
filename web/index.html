@@ -94,6 +94,21 @@
     </div>
   </main>
 
+  <dialog id="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-target delete-description">
+    <form method="dialog">
+      <h2 id="delete-title" data-i18n="deleteTitle"></h2>
+      <p id="delete-target" dir="auto"></p>
+      <p id="delete-description" data-i18n="deleteDescription"></p>
+      <label class="delete-option">
+        <input type="checkbox" id="delete-native">
+        <span id="delete-scope"></span>
+      </label>
+      <div class="actions">
+        <button class="button" value="cancel" data-i18n="dismiss" autofocus></button>
+        <button class="button danger" value="delete" data-i18n="deleteChat"></button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="interrupt" aria-labelledby="interrupt-title" aria-describedby="interrupt-description">
     <form method="dialog">
       <div class="warning"><svg><use href="./icons.svg#stop"/></svg></div>

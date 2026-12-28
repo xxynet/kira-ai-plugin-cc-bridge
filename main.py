@@ -315,6 +315,25 @@ class LocalCodingAgentsPlugin(BasePlugin):
         except ValueError as exc:
             raise HTTPException(403, str(exc)) from exc
 
+    @register.api("POST", "/conversations/{conversation_id}/delete")
+    async def conversation_delete(self, conversation_id: str, payload: dict):
+        panel = self._require_panel()
+        native = payload.get("native", False)
+        last_id = payload.get("last_id")
+        if not isinstance(native, bool) or not isinstance(last_id, str):
+            raise HTTPException(400, "Expected a task ID and a boolean native flag")
+        try:
+            await panel.delete_conversation(
+                conversation_id, payload.get("sid"), last_id, native
+            )
+        except ValueError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        return {"conversation_id": conversation_id}
+
     def _build_command(
         self, agent: str, task: str, resume: str | None = None
     ) -> list[str]:

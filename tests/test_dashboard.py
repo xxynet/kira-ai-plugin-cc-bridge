@@ -938,3 +938,83 @@ async def test_resume_interleaved_conversations_after_restart(setup, agent):
             )
     with pytest.raises(ValueError):
         await send("bad", conversation_id=a, new_session=True)
+
+
+@pytest.mark.asyncio
+async def test_delete_only_selected_conversation(setup, monkeypatch):
+    plugin, panel = setup
+    calls = []
+    monkeypatch.setattr(
+        sys.modules[TaskPanel.__module__],
+        "delete_native",
+        lambda *args: calls.append(args),
+    )
+    first = await panel.submit("chat:1", "codex", "first")
+    await finished(panel)
+    last = await panel.submit("chat:1", "codex", "next")
+    await finished(panel)
+    other = await panel.submit("chat:1", "codex", "keep", new_session=True)
+    await finished(panel)
+    cid = first["conversation_id"]
+    events = []
+    panel.listeners.add(lambda *event: events.append(event))
+    with pytest.raises(LookupError):
+        await panel.delete_conversation(cid, "chat:1", first["id"], True)
+    with pytest.raises(LookupError):
+        await panel.delete_conversation(cid, "chat:2", last["id"], True)
+    with pytest.raises(ValueError):
+        await panel.delete_conversation(cid, "denied", last["id"], True)
+    await panel.delete_conversation(cid, "chat:1", last["id"], False)
+    assert not calls and events == [
+        ("deleted", {"sid": "chat:1", "conversation_id": cid})
+    ]
+    assert [r["id"] for r in history(panel)] == [other["id"]]
+    with closing(sqlite3.connect(panel.store.path)) as db:
+        assert db.execute("SELECT task_id FROM messages").fetchall() == [(other["id"],)]
+        assert db.execute("SELECT conversation_id FROM sessions").fetchall() == [
+            (other["conversation_id"],)
+        ]
+    assert (plugin.root).is_dir()
+    with pytest.raises(ValueError):
+        await panel.submit("chat:1", "codex", "stale", conversation_id=cid)
+
+
+@pytest.mark.asyncio
+async def test_native_delete_busy_and_failure(setup, monkeypatch):
+    _, panel = setup
+    target = await panel.submit("chat:1", "codex", "first")
+    args = target["conversation_id"], "chat:1", target["id"], True
+    with pytest.raises(LookupError):
+        await panel.delete_conversation(*args)
+    await finished(panel)
+    sid = history(panel)[0]["cli_session_id"]
+    native = importlib.import_module(".native_sessions", spec.name)
+    from unittest.mock import Mock
+
+    command = Mock()
+    command.return_value.returncode = 1
+    monkeypatch.setattr(native.subprocess, "run", command)
+    with pytest.raises(RuntimeError):
+        await panel.delete_conversation(*args)
+    assert history(panel)[0]["id"] == target["id"]
+    assert command.call_args.args[0] == ["codex", "delete", "--force", sid]
+    command.return_value.returncode = 0
+    await panel.delete_conversation(*args)
+    assert history(panel) == []
+
+
+def test_claude_transcript_deletion(tmp_path, monkeypatch):
+    native = importlib.import_module(".native_sessions", spec.name)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    project = tmp_path / "projects" / "example"
+    project.mkdir(parents=True)
+    sid = str(uuid.uuid4())
+    target = project / (sid + ".jsonl")
+    keep = project / "other.jsonl"
+    keep.write_text("untouched")
+    target.write_text(json.dumps({"sessionId": sid, "cwd": str(tmp_path)}))
+    with pytest.raises(LookupError):
+        native.delete_native("claude", "claude", "mismatch", [sid])
+    assert target.exists()
+    native.delete_native("claude", "claude", os.path.normcase(str(tmp_path)), [sid])
+    assert not target.exists() and keep.read_text() == "untouched"

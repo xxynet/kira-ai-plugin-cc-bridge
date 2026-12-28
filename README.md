@@ -50,6 +50,8 @@ Open **CC Tasks** in the KiraAI sidebar. The page and all API endpoints use the 
 3. Select any conversation to restore its agent, directory and draft. Each conversation resumes its own successful CLI thread, even after a restart. If the first attempt failed, retry in the same conversation. Choose **New chat** to change agents or directories.
 4. **Interrupt and clear queue** stops the CLI process tree and cancels pending instructions for that chat and workspace. Failure and timeout also cancel its queue. Review partial edits before explicitly submitting again; cancellation does not roll back files.
 
+Use the trash button on a conversation to delete its CC Bridge messages and session mapping. Running or queued conversations cannot be deleted. The optional checkbox also permanently deletes linked local Codex sessions via `codex delete --force` or Claude Code chat transcripts under `projects`. This includes recorded failed attempts. CLI deletion can partially succeed. If it fails, the conversation remains in CC Bridge. This does not erase backups, logs, or remote history.
+
 The WebSocket at `/ws/plugin/kira-ai-plugin-cc-bridge/tasks` validates the host session cookie. It sends one snapshot with 160-character previews on connect or reconnect, then changed tasks and removals. Selecting a task loads its instruction and retained messages. Updates contain only new messages in sequence order. `first_seq` identifies the oldest retained message and `final_seq` marks the final reply without retransmitting it. Reverse proxies must support WebSocket upgrades. The plugin does not compare Origin with Host. Updates follow CLI assistant-message events, not token-level streaming. Tool arguments, reasoning events, and raw stderr are excluded. A silent CLI can remain “running” without output. There is no interactive terminal, approval prompt UI, automatic commit or rollback.
 
 Additional LLM-native tools: `coding_task_status()` queries only the caller's chat; `append_coding_task(agent, instruction, workspace="")` explicitly queues/resumes; `cancel_coding_task(workspace="")` cancels only that chat and workspace. The original submit tools still reject a second task in the same chat and directory rather than silently enqueueing. Completed, failed, timed-out and running-cancelled tasks publish a bounded completion notice to the original chat. Queued tasks cancelled before execution do not publish separate notices. Notice delivery is best effort (5-second limit), without replay after restart.
@@ -66,6 +68,7 @@ Under `/api/plugin/kira-ai-plugin-cc-bridge` (host authentication required):
 
 | Method / path | Behavior |
 | --- | --- |
+| `POST /conversations/{conversation_id}/delete` | Send `sid`, the latest task ID as `last_id`, and optional `native` (default `false`). |
 | `POST /tasks` | `{"sid":"qq:dm:1","agent":"codex","instruction":"...","workspace":"","queue":false,"new_session":false}` Returns the task ID, `conversation_id`, queued status and workspace. Pass `conversation_id` to continue a specific conversation. Without it, the most recently used conversation for the chat, directory, agent and executable is selected unless `new_session=true`. Do not combine an ID with `new_session=true`. |
 | `POST /tasks/{id}/cancel` | Stops the active task and clears its chat and workspace queue; completed IDs return 409. |
 

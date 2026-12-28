@@ -96,6 +96,50 @@ class TaskStore:
             )
             return [dict(row) for row in rows]
 
+    def deletion_target(self, conversation_id, sid, last_id, native):
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            row = db.execute(
+                "SELECT * FROM sessions WHERE conversation_id=? AND sid=?",
+                (conversation_id, sid),
+            ).fetchone()
+            tasks = db.execute(
+                "SELECT id,status,cli_session_id FROM tasks WHERE conversation_id=? ORDER BY seq DESC",
+                (conversation_id,),
+            ).fetchall()
+            if (
+                not row
+                or not tasks
+                or tasks[0]["id"] != last_id
+                or any(t["status"] in ("running", "queued") for t in tasks)
+            ):
+                raise LookupError("Conversation changed or still active")
+            ids = {row["session_id"], *(t["cli_session_id"] for t in tasks)} - {None}
+            if native:
+                for value in ids:
+                    if db.execute(
+                        """SELECT 1 FROM sessions WHERE conversation_id<>? AND session_id=?
+                        UNION ALL SELECT 1 FROM tasks WHERE conversation_id<>? AND cli_session_id=? LIMIT 1""",
+                        (conversation_id, value, conversation_id, value),
+                    ).fetchone():
+                        raise LookupError(
+                            "Another conversation references this CLI session"
+                        )
+            return dict(row), sorted(ids)
+
+    def delete_conversation(self, conversation_id, sid):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute(
+                "DELETE FROM tasks WHERE conversation_id=? AND sid=?",
+                (conversation_id, sid),
+            )
+            db.execute(
+                "DELETE FROM sessions WHERE conversation_id=? AND sid=?",
+                (conversation_id, sid),
+            )
+
     def recent(self, sid):
         with closing(sqlite3.connect(self.path)) as db:
             db.row_factory = sqlite3.Row

@@ -10,6 +10,7 @@ from pathlib import Path
 from . import cli
 from .task_messages import ACTIVE, TaskError, redact
 from .task_store import TaskStore
+from .native_sessions import delete_native
 
 
 def queue_key(record):
@@ -26,6 +27,7 @@ class TaskPanel:
         self.active = {}
         self.workers: dict[tuple[str, str], asyncio.Task] = {}
         self.stopping = set()
+        self.deleting = {}
         self._prompts = {}
         self.closing = False
         self.lock = asyncio.Lock()
@@ -176,6 +178,8 @@ class TaskPanel:
                 conversation_id = await asyncio.to_thread(
                     self.store.conversation, self.scope(record), conversation_id
                 )
+            if conversation_id in self.deleting:
+                raise ValueError("Conversation is being deleted")
             record["conversation_id"] = conversation_id or uuid.uuid4().hex
             self.active[record["id"]] = record
             self._prompts[record["id"]] = prompt
@@ -314,11 +318,55 @@ class TaskPanel:
             self.stopping.discard(key)
         return {"status": "cancelled"}
 
+    async def delete_conversation(self, conversation_id, sid, last_id, native):
+        self.allowed(sid)
+        async with self.lock:
+            if (
+                self.closing
+                or conversation_id in self.deleting
+                or any(
+                    r["conversation_id"] == conversation_id
+                    for r in self.active.values()
+                )
+            ):
+                raise LookupError("Conversation is busy")
+            operation = asyncio.create_task(
+                self._delete(conversation_id, sid, last_id, native)
+            )
+            self.deleting[conversation_id] = operation
+            operation.add_done_callback(
+                lambda _: self.deleting.pop(conversation_id, None)
+            )
+        await asyncio.shield(operation)
+
+    async def _delete(self, conversation_id, sid, last_id, native):
+        row, ids = await asyncio.to_thread(
+            self.store.deletion_target, conversation_id, sid, last_id, native
+        )
+        if native:
+            executable = self.scope(row)[3]
+            if executable != row["executable"]:
+                raise LookupError("Configured CLI executable has changed")
+            try:
+                await asyncio.to_thread(
+                    delete_native, row["agent"], executable, row["workspace"], ids
+                )
+            except Exception as exc:
+                self.plugin.log.exception(
+                    "Native deletion failed for conversation %s", conversation_id
+                )
+                raise RuntimeError("Native deletion failed") from exc
+        async with self.store_lock:
+            await asyncio.to_thread(
+                self.store.delete_conversation, conversation_id, sid
+            )
+            self.notify("deleted", {"sid": sid, "conversation_id": conversation_id})
+
     async def close(self):
         async with self.lock:
             self.closing = True
             self.notify("closing")
-            workers = list(self.workers.values())
+            workers = [*self.workers.values(), *self.deleting.values()]
             for key, worker in self.workers.items():
                 if key not in self.stopping:
                     worker.cancel()

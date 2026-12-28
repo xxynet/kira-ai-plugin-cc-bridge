@@ -110,6 +110,7 @@ def test_all_routes_reuse_default_host_auth(plugin_module):
             "task_page",
             "task_submit",
             "task_cancel",
+            "conversation_delete",
         )
     ]
     assert all(method.registration[2].get("auth", True) for method in methods)

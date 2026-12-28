@@ -88,7 +88,18 @@ function renderList() {
     button.onclick = () => {
       switchSession(r.sid, r.id, r);
     };
-    return button;
+    const row = document.createElement('div');
+    row.className = 'history-row';
+    button.className = 'history-open';
+    const remove = document.createElement('button');
+    remove.className = 'history-delete';
+    remove.type = 'button';
+    remove.title = t('deleteChat');
+    remove.setAttribute('aria-label', remove.title + ' · ' + group.first.instruction);
+    remove.disabled = tasks.some(item => group.ids.has(item.id) && active(item));
+    remove.onclick = () => confirmDelete(group);
+    row.replaceChildren(button, remove);
+    return row;
   }));
 }
 
@@ -242,6 +253,9 @@ function update(data) {
       }
       break;
     }
+    case 'deleted':
+      removeConversation(data.conversation_id);
+      return;
     case 'removed':
       tasks = tasks.filter(r => r.id !== data.id);
       if (selected === data.id) select(null);
@@ -319,6 +333,47 @@ $('compose').onsubmit = async e => {
     updateSubmit();
   }
 };
+const deleteDialog = $('delete-dialog');
+let pendingDelete = null;
+
+function confirmDelete(group) {
+  const task = group.last;
+  pendingDelete = task;
+  $('delete-target').textContent = [group.first.instruction, agentName(task.agent),
+    task.sid, formatDate(task.created, true), '#' + task.id.slice(0, 8)].join(' · ');
+  $('delete-native').checked = false;
+  $('delete-scope').textContent = t(task.agent === 'codex' ? 'deleteCodex' : 'deleteClaude');
+  deleteDialog.returnValue = '';
+  deleteDialog.showModal();
+}
+
+function removeConversation(id) {
+  const removed = tasks.filter(task => task.conversation_id === id);
+  for (const task of removed) drafts.delete(JSON.stringify([task.sid, id]));
+  tasks = tasks.filter(task => task.conversation_id !== id);
+  if (id === conversationId || removed.some(task => task.id === selected)) {
+    $('prompt').value = '';
+    setFresh(true);
+    select(null);
+  } else renderList();
+}
+
+deleteDialog.onclose = async () => {
+  const task = pendingDelete;
+  pendingDelete = null;
+  if (!task || deleteDialog.returnValue !== 'delete') return;
+  const id = task.conversation_id;
+  $('error').textContent = '';
+  try {
+    await api('/conversations/' + encodeURIComponent(id) + '/delete', {
+      sid: task.sid, last_id: task.id, native: $('delete-native').checked,
+    });
+    removeConversation(id);
+  } catch (err) {
+    $('error').textContent = t(err.status === 409 ? 'deleteConflict' : err.status === 502 ? 'deleteFailed' : 'error');
+  }
+};
+
 const interrupt = $('interrupt');
 let pendingCancel = null;
 $('cancel').onclick = () => {

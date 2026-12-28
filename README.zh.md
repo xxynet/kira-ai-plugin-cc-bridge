@@ -50,6 +50,8 @@ Codex 默认 `read-only`，只接受 `read-only` / `workspace-write`；Claude Co
 3. 点击任意历史对话，恢复对应的执行器、工作目录和草稿。重启后仍可续接该对话上次成功建立的 CLI 线程。首轮失败可在原对话重试。更换执行器或目录时请点击**新会话**。
 4. **主动中断并清空队列**会终止 CLI 进程树并取消该聊天在此目录的待执行指令。失败、超时也会清空队列。取消不回滚已产生的文件修改，请审阅后再明确提交。
 
+点击历史对话上的垃圾桶按钮，可删除该对话在 CC Bridge 中的消息及会话关联。运行中或排队中的对话不能删除。勾选可选项后，还会通过 `codex delete --force` 永久删除关联的 Codex 本地会话，或删除 Claude Code 在 `projects` 下的聊天正文文件，包括已记录的失败尝试。CLI 删除可能部分成功，失败时 CC Bridge 会保留该对话。备份、日志和远端历史不在删除范围内。
+
 面板通过 WebSocket `/ws/plugin/kira-ai-plugin-cc-bridge/tasks` 校验宿主会话 Cookie。连接或重连时接收一次任务摘要（每条指令最多 160 个字符），之后只推送变更和移除的任务。选中任务后接收完整指令和保留的消息，后续按序号推送新增消息。`first_seq` 表示最早保留的消息序号，`final_seq` 标识最终答复，无需重发正文。反向代理需支持 WebSocket 升级。插件不比较 Origin 和 Host。增量粒度为 CLI 助手消息事件，不是逐 token；不展示工具参数、推理事件或原始 stderr。CLI 没有输出时仍可能正在运行。没有交互终端、审批弹窗、自动提交或自动回滚。
 
 新增 LLM 原生工具：`coding_task_status()` 仅查询当前聊天；`append_coding_task(agent, instruction, workspace="")` 明确排队/续接；`cancel_coding_task(workspace="")` 仅中断当前聊天在指定目录的任务。原提交工具仍拒绝相同聊天与目录内第二个运行任务，不会悄悄排队。完成、失败、超时及运行中取消的任务向原聊天发送限量通知；执行前取消的排队任务不分别发通知。通知最多等待 5 秒，失败不重放，重启也不补发。
@@ -66,6 +68,7 @@ Codex 默认 `read-only`，只接受 `read-only` / `workspace-write`；Claude Co
 
 | 方法与路径 | 行为 |
 | --- | --- |
+| `POST /conversations/{conversation_id}/delete` | 传入 `sid`、最新任务 ID `last_id` 和可选的 `native`（默认为 `false`）。 |
 | `POST /tasks` | `{"sid":"qq:dm:1","agent":"codex","instruction":"...","workspace":"","queue":false,"new_session":false}` 返回任务 ID、`conversation_id`、排队状态和工作目录。传入 `conversation_id` 续接指定对话。省略时默认选择同一聊天、目录、执行器和可执行文件下最近使用的对话。传入 `new_session=true` 可新建对话，不能同时指定对话 ID。 |
 | `POST /tasks/{id}/cancel` | 停止对应聊天在此目录的运行任务并清空队列，已结束 ID 返回 409。 |
 

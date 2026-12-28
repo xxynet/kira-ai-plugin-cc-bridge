@@ -89,6 +89,9 @@ async def stream_tasks(ws, plugin):
             return
         if not plugin._session_is_allowed(record["sid"]):
             return
+        if kind == "deleted":
+            enqueue({"type": "deleted", "conversation_id": record["conversation_id"]})
+            return
         key = record["id"]
         if kind == "removed":
             enqueue({"type": "removed", "id": key})
