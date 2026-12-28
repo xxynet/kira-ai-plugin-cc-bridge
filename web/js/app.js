@@ -40,10 +40,11 @@ function renderList() {
   const sid = $('session').value.trim();
   const visible = tasks.filter(r => !sid || r.sid === sid);
   $('submit-label').textContent = t(sid && visible.some(r => active(r) && [r.requested_workspace || '', r.workspace].includes($('workspace').value.trim())) ? 'queue' : 'submit');
-  const optionsKey = JSON.stringify([lang, sessions]);
+  const options = [...new Set([...sessions, ...tasks.map(r => r.sid)])].sort();
+  const optionsKey = JSON.stringify([lang, options]);
   if (optionsKey !== sessionKey) {
     sessionKey = optionsKey;
-    $('sessions').replaceChildren(...['', ...sessions].map(value => {
+    $('sessions').replaceChildren(...['', ...options].map(value => {
       const option = document.createElement('option');
       option.value = value;
       option.textContent = value || t('allSessions');
@@ -156,35 +157,52 @@ function select(id) {
 }
 
 function update(data) {
-  if (data.snapshot) {
-    tasks = data.tasks;
-    $('workspace').hidden = !data.allow_custom_workspace;
-    if (connected === false) $('error').textContent = '';
-    connected = true;
-    if (selected && !tasks.some(r => r.id === selected)) resetSelection(null);
-    if (selected) subscribe(selected);
-  } else if (data.tasks) {
-    const changes = new Map(data.tasks.map(r => [r.id, r]));
-    const existing = new Set(tasks.map(r => r.id));
-    tasks = [
-      ...data.tasks.filter(r => !existing.has(r.id)),
-      ...tasks.filter(r => !data.removed.includes(r.id)).map(r => changes.get(r.id) || r),
-    ];
-  }
-  if (data.sessions) sessions = data.sessions;
-  if (selected && (data.missing === selected || data.removed?.includes(selected))) {
-    select(null);
-  }
-  const r = data.detail;
-  if (r && r.id === selected && (r.reset || detail)) {
-    const messages = r.reset ? [] : detail.messages.filter(m => m.seq >= r.first_seq);
-    for (const message of r.messages) {
-      if (!messages.length || message.seq > messages.at(-1).seq) messages.push(message);
+  switch (data.type) {
+    case 'snapshot':
+      tasks = data.tasks;
+      sessions = data.sessions;
+      $('workspace').hidden = !data.allow_custom_workspace;
+      if (connected === false) $('error').textContent = '';
+      connected = true;
+      if (selected && !tasks.some(r => r.id === selected)) resetSelection(null);
+      if (selected) subscribe(selected);
+      break;
+    case 'task': {
+      const task = data.task;
+      const index = tasks.findIndex(r => r.id === task.id);
+      if (index < 0) tasks.unshift(task);
+      else tasks[index] = task;
+      if (detail?.id === task.id) {
+        Object.assign(detail, task, {instruction: detail.instruction});
+      }
+      break;
     }
-    if (r.final_seq && messages.at(-1)?.seq === r.final_seq) messages.at(-1).type = 'final';
-    detail = {...(r.reset ? {} : detail), ...r, messages};
+    case 'removed':
+      tasks = tasks.filter(r => r.id !== data.id);
+      if (selected === data.id) select(null);
+      break;
+    case 'missing':
+      if (selected === data.id) select(null);
+      return;
+    case 'detail':
+      if (data.detail.id !== selected) return;
+      detail = data.detail;
+      renderDetail();
+      return;
+    case 'messages': {
+      if (detail?.id !== data.id) return;
+      detail.first_seq = data.first_seq;
+      const messages = detail.messages.filter(m => m.seq >= data.first_seq);
+      messages.push(...data.messages);
+      if (data.final_seq && messages.at(-1)?.seq === data.final_seq) messages.at(-1).type = 'final';
+      detail.messages = messages;
+      renderDetail();
+      return;
+    }
+    default:
+      return;
   }
-  if (data.tasks) renderList();
+  renderList();
   renderDetail();
 }
 

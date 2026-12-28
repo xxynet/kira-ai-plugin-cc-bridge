@@ -54,6 +54,8 @@ Codex 默认 `read-only`，只接受 `read-only` / `workspace-write`；Claude Co
 
 新增 LLM 原生工具：`coding_task_status()` 仅查询当前聊天；`append_coding_task(agent, instruction, workspace="")` 明确排队/续接；`cancel_coding_task(workspace="")` 仅中断当前聊天在指定目录的任务。原提交工具仍拒绝相同聊天与目录内第二个运行任务，不会悄悄排队。完成、失败、超时及运行中取消的任务向原聊天发送限量通知；执行前取消的排队任务不分别发通知。通知最多等待 5 秒，失败不重放，重启也不补发。
 
+调度器只保留排队和运行中的任务，历史按需从 SQLite 读取。WebSocket 首次发送 snapshot，后续通过 task、messages 和 removed 事件更新任务、追加消息和移除历史。选中任务后返回 detail，任务不存在或不可见时返回 missing。
+
 ## API 与安全边界
 
 面板显示失败类别和可用的退出码。KiraAI 日志会记录 CLI 诊断、CLI 错误事件及异常详情，可能包含凭据和私有路径。请限制日志访问权限，并在分享前检查内容。
@@ -64,8 +66,6 @@ Codex 默认 `read-only`，只接受 `read-only` / `workspace-write`；Claude Co
 
 | 方法与路径 | 行为 |
 | --- | --- |
-| `GET /tasks` | 有限历史元数据及允许会话，不含输出。 |
-| `GET /tasks/{id}?after=0` | 返回任务详情和序号大于 `after` 的消息。下次查询传入已收到的最后一条消息序号。未知或不允许的任务返回 404。 |
 | `POST /tasks` | `{"sid":"qq:dm:1","agent":"codex","instruction":"...","workspace":"","queue":false,"new_session":false}` 返回任务 ID、排队状态和实际工作目录。 |
 | `POST /tasks/{id}/cancel` | 停止对应聊天在此目录的运行任务并清空队列，已结束 ID 返回 409。 |
 

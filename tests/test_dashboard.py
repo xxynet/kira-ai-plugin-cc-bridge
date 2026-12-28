@@ -7,17 +7,25 @@ import sqlite3
 import sys
 import threading
 import uuid
+from collections import deque
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 spec = importlib.util.spec_from_file_location(
-    "dashboard", Path(__file__).parents[1] / "dashboard.py"
+    "bridge_dashboard_test", Path(__file__).parents[1] / "__init__.py"
 )
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
-TaskPanel, redact = module.TaskPanel, module.redact
+package = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = package
+module = importlib.import_module(".task_messages", spec.name)
+cli = importlib.import_module(".cli", spec.name)
+TaskPanel = importlib.import_module(".dashboard", spec.name).TaskPanel
+redact = module.redact
+
+
+def history(panel):
+    return [panel.store.detail(row["id"]) for row in reversed(panel.store.summaries())]
 
 
 def assert_windows_exit(pid):
@@ -89,9 +97,9 @@ async def test_queue_resume_isolation_and_restart(setup):
     await panel.submit("chat:1", "codex", "two", queue=True)
     await panel.submit("chat:2", "codex", "other")
     await finished(panel)
-    first_id = panel.store.resume(panel.identity(panel.records[0]))
+    first_id = panel.store.resume(panel.identity(history(panel)[0]))
     assert len(plugin.notices) == 3
-    assert all(r["status"] == "completed" for r in panel.records)
+    assert all(r["status"] == "completed" for r in history(panel))
     assert any(resume is not None for _, resume in plugin.commands)
     assert [r["result"] for r in plugin.notices if r["sid"] == "chat:1"] == [
         "one",
@@ -117,7 +125,7 @@ async def test_allowlist_and_input_limits(setup):
     ]:
         with pytest.raises(ValueError):
             await panel.submit(sid, agent, prompt)
-    assert not panel.records
+    assert not history(panel)
 
 
 @pytest.mark.asyncio
@@ -134,7 +142,7 @@ async def test_cancel_before_worker_starts(setup, monkeypatch):
     await panel.submit("chat:1", "codex", "one")
     await panel.submit("chat:1", "codex", "two", queue=True)
     await panel.cancel("chat:1")
-    assert all(r["status"] == "cancelled" for r in panel.records)
+    assert all(r["status"] == "cancelled" for r in history(panel))
     assert not panel._prompts
     ready.set()
     await finished(panel)
@@ -161,12 +169,12 @@ async def test_cancel_during_launch(setup, monkeypatch):
     monkeypatch.setattr(loop, "subprocess_exec", delayed_launch)
     await panel.submit("chat:1", "codex", "one")
     await asyncio.wait_for(started.wait(), 3)
-    cancel = asyncio.create_task(panel.cancel("chat:1", panel.records[0]["id"]))
+    cancel = asyncio.create_task(panel.cancel("chat:1", history(panel)[0]["id"]))
     await asyncio.sleep(0)
     release.set()
     await asyncio.wait_for(cancel, 6)
     assert transports[0].get_returncode() is not None
-    assert panel.records[0]["status"] == "cancelled"
+    assert history(panel)[0]["status"] == "cancelled"
 
 
 @pytest.mark.asyncio
@@ -177,7 +185,7 @@ async def test_timeout_stops_queue_and_leaves_edits(setup):
     await panel.submit("chat:1", "codex", "one")
     await panel.submit("chat:1", "codex", "two", queue=True)
     await finished(panel)
-    assert [r["status"] for r in panel.records] == ["timed_out", "cancelled"]
+    assert [r["status"] for r in history(panel)] == ["timed_out", "cancelled"]
     assert (plugin.root / "example.txt").read_text() == "changed\n"
     assert len(plugin.notices) == 1
 
@@ -193,7 +201,7 @@ async def test_running_cancel_kills_process_group(setup):
         await asyncio.sleep(0.01)
     child = int((plugin.root / "child.pid").read_text())
     await panel.cancel("chat:1")
-    assert panel.records[0]["status"] == "cancelled"
+    assert history(panel)[0]["status"] == "cancelled"
     if os.name == "nt":
         assert_windows_exit(child)
         return
@@ -210,10 +218,11 @@ async def test_restart_marks_pending_and_never_replays(setup):
     plugin, panel = setup
     await panel.submit("chat:1", "codex", "secret instruction")
     await panel.cancel("chat:1")
-    panel.records[0]["status"] = "running"
-    await panel.save(*panel.records)
+    record = history(panel)[0]
+    record["status"] = "running"
+    await panel.save(record)
     reloaded = TaskPanel(plugin, panel.data)
-    assert reloaded.records[0]["status"] == "interrupted"
+    assert history(reloaded)[0]["status"] == "interrupted"
     assert not reloaded.workers and not reloaded._prompts
 
 
@@ -227,7 +236,7 @@ def test_redaction_limits(setup):
             "text": "api_key=secret ghp_abcdef " + "x" * 60000,
         },
     }
-    panel.consume(r, json.dumps(payload).encode(), {}, "codex")
+    cli.consume(panel.plugin, r, json.dumps(payload).encode(), {}, "codex")
     message = r["messages"][0]
     assert "secret" not in message["content"] and "ghp_abcdef" not in message["content"]
     assert len(message["content"]) == 50000 and message["clipped"]
@@ -243,7 +252,7 @@ async def test_failure_and_close_stop_queue(setup):
     await panel.submit("chat:1", "codex", "one")
     await panel.submit("chat:1", "codex", "two", queue=True)
     await finished(panel)
-    assert [r["status"] for r in panel.records] == ["failed", "cancelled"]
+    assert [r["status"] for r in history(panel)] == ["failed", "cancelled"]
     await panel.close()
     with pytest.raises(ValueError):
         await panel.submit("chat:1", "codex", "closed")
@@ -267,7 +276,7 @@ time.sleep(10)
         await asyncio.sleep(0.01)
     await asyncio.wait_for(panel.cancel("chat:1"), 5)
     assert (plugin.root / "term").exists()
-    assert panel.records[0]["status"] == "cancelled"
+    assert history(panel)[0]["status"] == "cancelled"
 
 
 @pytest.mark.asyncio
@@ -278,8 +287,8 @@ async def test_queue_limit(setup, monkeypatch):
         await asyncio.Event().wait()
 
     monkeypatch.setattr(panel, "execute", wait_for_cancel)
-    changed = asyncio.Event()
-    panel.listeners.add(lambda task_id: changed.set())
+    changed = []
+    panel.listeners.add(lambda kind, row: changed.append((kind, row["status"])))
     for _ in range(9):
         await panel.submit("chat:1", "codex", "next", queue=True)
     with pytest.raises(ValueError):
@@ -287,8 +296,8 @@ async def test_queue_limit(setup, monkeypatch):
     changed.clear()
     await panel.cancel("chat:1")
     await finished(panel)
-    assert changed.is_set()
-    assert all(r["status"] == "cancelled" for r in panel.records)
+    assert changed == [("task", "cancelled")] * 9
+    assert all(r["status"] == "cancelled" for r in history(panel))
 
 
 @pytest.mark.asyncio
@@ -297,23 +306,23 @@ async def test_live_output_and_missing_id_fail_closed(setup):
     plugin.script = "import json,time,sys; sys.stdin.read(); print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'你好🌧'}}),flush=True); time.sleep(.25)"
     await panel.submit("chat:1", "codex", "first")
     for _ in range(100):
-        if panel.records[0]["messages"]:
+        if history(panel)[0]["messages"]:
             break
         await asyncio.sleep(0.01)
-    assert panel.records[0]["status"] == "running"
-    assert panel.records[0]["messages"][0]["content"] == "你好🌧"
+    assert history(panel)[0]["status"] == "running"
+    assert history(panel)[0]["messages"][0]["content"] == "你好🌧"
     await finished(panel)
     await panel.submit("chat:1", "codex", "follow up")
     await finished(panel)
-    assert panel.records[-1]["status"] == "failed"
+    assert history(panel)[-1]["status"] == "failed"
     assert len(plugin.commands) == 1
     plugin.plugin_cfg = {"changed": True}
     await panel.submit("chat:1", "codex", "new configuration")
     await finished(panel)
-    assert panel.records[-1]["failure"] == "missingSession"
+    assert history(panel)[-1]["failure"] == "missingSession"
     await panel.submit("chat:1", "codex", "reset", new_session=True)
     await finished(panel)
-    assert panel.records[-1]["status"] == "completed"
+    assert history(panel)[-1]["status"] == "completed"
     assert len(plugin.commands) == 2
 
 
@@ -337,7 +346,9 @@ def test_claude_events_are_sanitized(setup):
         {"type": "result", "result": "token=private"},
     ]
     for event in events:
-        panel.consume(record, json.dumps(event).encode(), sessions, "claude")
+        cli.consume(
+            panel.plugin, record, json.dumps(event).encode(), sessions, "claude"
+        )
     assert sessions == {"claude": session}
     assert len(record["messages"]) == 1
     assert record["messages"][0]["content"] == "token=[REDACTED]"
@@ -350,7 +361,7 @@ async def test_close_before_worker_starts_and_non_string_agent(setup):
         await panel.submit("chat:1", {}, "task")
     await panel.submit("chat:1", "codex", "task")
     await panel.close()
-    assert panel.records[0]["status"] == "cancelled"
+    assert history(panel)[0]["status"] == "cancelled"
     assert not panel.workers and not panel._prompts
 
 
@@ -397,7 +408,7 @@ async def test_parallel_chats_and_projects_cancel_independently(setup, monkeypat
     await panel.cancel("chat:1", workspace="other")
     release.set()
     await finished(panel)
-    assert [r["status"] for r in panel.records] == [
+    assert [r["status"] for r in history(panel)] == [
         "completed",
         "completed",
         "cancelled",
@@ -411,7 +422,7 @@ async def test_project_resume_and_reset(setup):
     for project in ("a", "b"):
         await panel.submit("chat:1", "codex", "first", workspace=project)
         await finished(panel)
-    first = panel.store.resume(panel.identity(panel.records[0]))
+    first = panel.store.resume(panel.identity(history(panel)[0]))
     plugin.plugin_cfg = {"timeout_seconds": 18, "claude": {"model": "unrelated"}}
     await panel.submit("chat:1", "codex", "continue", workspace="./a")
     await finished(panel)
@@ -435,8 +446,8 @@ print(json.dumps(dict(type='result',result='中'*30000),ensure_ascii=False))
 """
     await panel.submit("chat:1", "codex", "large")
     await finished(panel)
-    assert panel.records[0]["status"] == "completed"
-    assert panel.records[0]["messages"][0]["content"] == "中" * 30000
+    assert history(panel)[0]["status"] == "completed"
+    assert history(panel)[0]["messages"][0]["content"] == "中" * 30000
     assert len(plugin.notices[0]["result"]) == 1000
     assert plugin.notices[0]["result"].endswith("[truncated]")
 
@@ -459,14 +470,14 @@ async def test_new_submission_during_failed_notice_survives(setup, monkeypatch):
     await panel.submit("chat:1", "codex", "discard", queue=True)
     await asyncio.wait_for(notifying.wait(), 3)
     try:
-        assert panel.records[1]["status"] == "cancelled"
+        assert history(panel)[1]["status"] == "cancelled"
         plugin.script = success
         await panel.submit("chat:1", "claude", "fresh")
     finally:
         release.set()
     await finished(panel)
-    assert [r["status"] for r in panel.records] == ["failed", "cancelled", "completed"]
-    assert panel.records[-1]["messages"][-1]["content"] == "fresh"
+    assert [r["status"] for r in history(panel)] == ["failed", "cancelled", "completed"]
+    assert history(panel)[-1]["messages"][-1]["content"] == "fresh"
     assert not panel._prompts
 
 
@@ -485,9 +496,12 @@ async def test_sqlite_only_updates_changed_rows(setup):
     await panel.submit("chat:2", "claude", "next")
     await finished(panel)
     reloaded = TaskPanel(plugin, panel.data)
-    assert reloaded.records == panel.records
-    assert reloaded.store.resume(panel.identity(panel.records[0]))
-    assert [r["messages"][-1]["content"] for r in reloaded.records] == ["first", "next"]
+    assert not panel.active and not reloaded.active
+    assert reloaded.store.resume(panel.identity(history(panel)[0]))
+    assert [r["messages"][-1]["content"] for r in history(reloaded)] == [
+        "first",
+        "next",
+    ]
 
 
 @pytest.mark.asyncio
@@ -495,20 +509,22 @@ async def test_sqlite_transaction_rollback_and_retry(setup):
     plugin, panel = setup
     await panel.submit("chat:1", "codex", "first")
     await finished(panel)
-    panel.records[0]["reason"] = "updated"
-    identity = panel.identity(panel.records[0])
+    record = history(panel)[0]
+    record.update(reason="updated", saved_seq=1)
+    identity = panel.identity(history(panel)[0])
     replacement = str(uuid.uuid4())
     with closing(sqlite3.connect(panel.store.path)) as db:
         db.execute("""CREATE TRIGGER reject_session BEFORE UPDATE ON sessions
                       BEGIN SELECT RAISE(ABORT, 'blocked'); END""")
         with pytest.raises(sqlite3.IntegrityError, match="blocked"):
-            await panel.save(panel.records[0], session=(*identity, replacement))
+            await panel.save(record, session=(*identity, replacement))
         assert db.execute("SELECT reason FROM tasks").fetchone() == (None,)
         db.execute("DROP TRIGGER reject_session")
-    await panel.save(panel.records[0], session=(*identity, replacement))
+    await panel.save(record, session=(*identity, replacement))
     reloaded = TaskPanel(plugin, panel.data)
-    assert reloaded.records == panel.records
-    assert reloaded.store.resume(panel.identity(panel.records[0]))
+    assert not panel.active and not reloaded.active
+    assert reloaded.store.resume(identity) == replacement
+    assert history(reloaded)[0]["reason"] == "updated"
 
 
 @pytest.mark.asyncio
@@ -516,18 +532,18 @@ async def test_history_eviction_persists_in_order(setup):
     plugin, panel = setup
     await panel.submit("chat:1", "codex", "first")
     await finished(panel)
-    panel.records.extend(dict(panel.records[0], id=str(i)) for i in range(99))
-    await panel.save(*panel.records)
+    first = history(panel)[0]
+    await panel.save(*(dict(first, id=str(i)) for i in range(99)))
     await panel.submit("chat:2", "codex", "newest")
     await finished(panel)
     reloaded = TaskPanel(plugin, panel.data)
     with closing(sqlite3.connect(panel.store.path)) as db:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         assert db.execute("SELECT count(*) FROM messages").fetchone() == (100,)
-    assert len(reloaded.records) == 100
-    assert reloaded.records[0]["id"] == "0"
-    assert reloaded.records[-1]["messages"][0]["content"] == "newest"
-    assert reloaded.records == panel.records
+    assert len(history(reloaded)) == 100
+    assert history(reloaded)[0]["id"] == "0"
+    assert history(reloaded)[-1]["messages"][0]["content"] == "newest"
+    assert not panel.active and not reloaded.active
 
 
 @pytest.mark.asyncio
@@ -554,17 +570,18 @@ async def test_cancelled_write_finishes_before_next_transaction(setup, monkeypat
     write = panel.store.write
     writes = []
 
-    def slow_write(records, session, removed):
+    def slow_write(records, session):
         assert threading.current_thread() is not threading.main_thread()
         writes.append(records[0].get("reason"))
         loop.call_soon_threadsafe(started.set)
         assert release.wait(3)
-        return write(records, session, removed)
+        return write(records, session)
 
     await panel.submit("chat:1", "codex", "first")
     await finished(panel)
     monkeypatch.setattr(panel.store, "write", slow_write)
-    record = panel.records[0]
+    record = history(panel)[0]
+    record["saved_seq"] = 1
     first = asyncio.create_task(panel.save(record))
     await asyncio.wait_for(started.wait(), 2)
     first.cancel()
@@ -576,7 +593,7 @@ async def test_cancelled_write_finishes_before_next_transaction(setup, monkeypat
         await first
     await second
     assert writes == [None, "second"]
-    assert TaskPanel(panel.plugin, panel.data).records == panel.records
+    assert history(TaskPanel(panel.plugin, panel.data))[0]["reason"] == "second"
 
 
 @pytest.mark.asyncio
@@ -594,7 +611,7 @@ sys.exit(19)
     assert "exit 19" in plugin.notices[0]["result"]
     assert plugin.notices[0]["failure"] == "cliFailed"
     assert plugin.notices[0]["exit_code"] == 19
-    assert "diagnostic detail" not in str(TaskPanel(plugin, panel.data).records)
+    assert "diagnostic detail" not in str(history(TaskPanel(plugin, panel.data)))
 
 
 @pytest.mark.asyncio
@@ -606,7 +623,7 @@ async def test_stale_cancellation_cannot_stop_new_worker(setup):
     with pytest.raises(LookupError):
         await panel.cancel("chat:1", first["id"])
     await finished(panel)
-    assert panel.records[-1]["status"] == "completed"
+    assert history(panel)[-1]["status"] == "completed"
 
 
 @pytest.mark.asyncio
@@ -618,12 +635,12 @@ print(json.dumps({'type':'result','result':'ok\ud800🌧'}))
 """
     await panel.submit("chat:1", "claude", "first")
     await finished(panel)
-    first = panel.records[0]
+    first = history(panel)[0]
     assert first["messages"][-1]["content"] == "ok\\ud800🌧"
     await panel.submit("chat:2", "codex", "next")
     await finished(panel)
-    assert all(r["status"] == "completed" for r in panel.records)
-    assert TaskPanel(plugin, panel.data).records == panel.records
+    assert all(r["status"] == "completed" for r in history(panel))
+    assert not panel.active and not TaskPanel(plugin, panel.data).active
 
 
 @pytest.mark.asyncio
@@ -646,7 +663,7 @@ async def test_cancel_queue_during_notice_preserves_completed_task(setup, monkey
     finally:
         release.set()
     await finished(panel)
-    assert [r["status"] for r in panel.records] == ["completed", "cancelled"]
+    assert [r["status"] for r in history(panel)] == ["completed", "cancelled"]
     assert [r["result"] for r in plugin.notices] == ["first"]
 
 
@@ -666,8 +683,8 @@ async def test_stderr_logged_in_order_off_loop(setup, monkeypatch):
     await panel.submit("chat:1", "codex", "diagnostics")
     await finished(panel)
     assert "".join(chunks) == expected
-    assert "日志" not in str(TaskPanel(plugin, panel.data).records)
-    assert panel.records[0]["status"] == "completed"
+    assert "日志" not in str(history(TaskPanel(plugin, panel.data)))
+    assert history(panel)[0]["status"] == "completed"
 
 
 @pytest.mark.asyncio
@@ -682,8 +699,8 @@ async def test_over_100_chats_keep_independent_sessions(setup, monkeypatch):
     for i in range(101):
         await panel.submit(f"qq:dm:{i}", "codex", "run")
         await finished(panel)
-    assert len(panel.records) == 100
-    assert panel.records[-1]["status"] == "completed"
+    assert len(history(panel)) == 100
+    assert history(panel)[-1]["status"] == "completed"
     with closing(sqlite3.connect(panel.store.path)) as db:
         assert db.execute("SELECT count(*) FROM sessions").fetchone() == (101,)
 
@@ -715,7 +732,7 @@ async def test_failure_while_saving_followup(setup, monkeypatch):
     monkeypatch.setattr(panel, "save", delayed_save)
     await panel.submit("chat:1", "codex", "follow", queue=True)
     await finished(panel)
-    assert [r["status"] for r in TaskPanel(plugin, panel.data).records] == [
+    assert [r["status"] for r in history(TaskPanel(plugin, panel.data))] == [
         "failed",
         "cancelled",
     ]
@@ -732,8 +749,8 @@ print("x"*(8*1024*1024+1))
 """
     await panel.submit("chat:1", "codex", "large")
     await finished(panel)
-    assert panel.records[0]["failure"] == "eventTooLarge"
-    assert panel.records[0]["status"] == "failed"
+    assert history(panel)[0]["failure"] == "eventTooLarge"
+    assert history(panel)[0]["status"] == "failed"
 
 
 @pytest.mark.asyncio
@@ -749,13 +766,13 @@ print(json.dumps({'type':'result','result':'answer'}))
 """
     await panel.submit("chat:1", "claude", "test")
     await finished(panel)
-    record = panel.records[0]
+    record = history(panel)[0]
     assert [(m["seq"], m["type"], m["content"]) for m in record["messages"]] == [
         (2, "assistant", "second"),
         (3, "final", "answer"),
     ]
     assert plugin.notices[0]["result"] == "answer"
-    assert TaskPanel(plugin, panel.data).records == panel.records
+    assert not panel.active and not TaskPanel(plugin, panel.data).active
 
 
 @pytest.mark.asyncio
@@ -763,7 +780,7 @@ async def test_incremental_messages_survive_interruption(setup):
     plugin, panel = setup
     await panel.submit("chat:1", "codex", "first")
     await finished(panel)
-    record = panel.records[0]
+    record = history(panel)[0]
     record["status"] = "running"
     record["messages"] = []
     record["id"] = "in-progress"
@@ -781,7 +798,48 @@ async def test_incremental_messages_survive_interruption(setup):
     await panel.save(record, incremental=True)
     with closing(sqlite3.connect(panel.store.path)) as db, db:
         db.execute("DROP TRIGGER unchanged")
-    recovered = TaskPanel(plugin, panel.data).records[-1]
+    recovered = history(TaskPanel(plugin, panel.data))[-1]
     assert recovered["status"] == "interrupted"
     assert recovered["messages"] == record["messages"]
     assert module.task_result(recovered, 1000) == ""
+
+
+def test_message_limits_do_not_scan_previous_output(monkeypatch):
+    class Window(deque):
+        def __iter__(self):
+            raise AssertionError("append must not walk the window")
+
+    monkeypatch.setattr(module, "MESSAGE_COUNT", 2)
+    monkeypatch.setattr(module, "HISTORY_LIMIT", 7)
+    record = dict(messages=Window())
+    for text in ("one", "two", "ok"):
+        module.append_message(record, text)
+    assert record["message_chars"] == 5
+    assert record["messages"][0]["seq"] == 2
+    module.append_message(record, "abcdef")
+    assert record["message_chars"] == 6
+    assert record["messages"][0]["seq"] == 4
+
+
+@pytest.mark.asyncio
+async def test_restart_and_previews_skip_message_history(setup, monkeypatch):
+    plugin, panel = setup
+    await panel.submit("chat:1", "codex", "x" * 400)
+    await finished(panel)
+    assert not panel.active
+    statements = []
+    connect = sqlite3.connect
+
+    def trace(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", trace)
+    reloaded = TaskPanel(plugin, panel.data)
+    assert not reloaded.active
+    assert not any("SELECT" in sql.upper() for sql in statements)
+    (preview,) = reloaded.store.summaries()
+    assert preview["instruction"] == "x" * 160
+    assert not any("FROM MESSAGES" in sql.upper() for sql in statements)
+    assert reloaded.store.detail(preview["id"])["messages"][0]["content"] == "x" * 400

@@ -54,6 +54,8 @@ The same-origin WebSocket at `/ws/plugin/kira-ai-plugin-cc-bridge/tasks` validat
 
 Additional LLM-native tools: `coding_task_status()` queries only the caller's chat; `append_coding_task(agent, instruction, workspace="")` explicitly queues/resumes; `cancel_coding_task(workspace="")` cancels only that chat and workspace. The original submit tools still reject a second task in the same chat and directory rather than silently enqueueing. Completed, failed, timed-out and running-cancelled tasks publish a bounded completion notice to the original chat. Queued tasks cancelled before execution do not publish separate notices. Notice delivery is best effort (5-second limit), without replay after restart.
 
+Task history is read from SQLite on demand. Only queued and running tasks stay in the scheduler. The WebSocket sends a snapshot followed by task, messages and removed events. Selecting a task returns detail or missing.
+
 ## API and state
 
 The panel shows failure categories and available exit codes. KiraAI logs include CLI diagnostics, CLI error events and exception details. They can contain credentials and private paths. Restrict log access and review logs before sharing.
@@ -64,8 +66,6 @@ Under `/api/plugin/kira-ai-plugin-cc-bridge` (host authentication required):
 
 | Method / path | Behavior |
 | --- | --- |
-| `GET /tasks` | Bounded history metadata and allowed session IDs; excludes output. |
-| `GET /tasks/{id}?after=0` | Task detail and messages with `seq > after`. Use the last received sequence for the next request. Unknown/denied tasks return 404. |
 | `POST /tasks` | `{"sid":"qq:dm:1","agent":"codex","instruction":"...","workspace":"","queue":false,"new_session":false}` Returns the task ID, queued status and resolved workspace. |
 | `POST /tasks/{id}/cancel` | Stops the active task and clears its chat and workspace queue; completed IDs return 409. |
 

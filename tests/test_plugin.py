@@ -108,8 +108,6 @@ def test_all_routes_reuse_default_host_auth(plugin_module):
         getattr(plugin_module.LocalCodingAgentsPlugin, name)
         for name in (
             "task_page",
-            "task_list",
-            "task_detail",
             "task_submit",
             "task_cancel",
         )
@@ -118,43 +116,28 @@ def test_all_routes_reuse_default_host_auth(plugin_module):
 
 
 @pytest.mark.asyncio
-async def test_api_incremental_output_whitelist_and_tool_scope(plugin_module):
+async def test_tool_scope(plugin_module, tmp_path):
     plugin = plugin_module.LocalCodingAgentsPlugin(None, {})
     plugin.allowed_sessions = {"chat:1"}
-    plugin.panel = SimpleNamespace(
-        closing=False,
-        sessions={},
-        records=[
+    plugin.panel = plugin_module.TaskPanel(plugin, tmp_path / "state")
+    assert not hasattr(plugin, "task_list") and not hasattr(plugin, "task_detail")
+    for sid, text in (("chat:1", "done"), ("chat:2", "hidden")):
+        await plugin.panel.save(
             dict(
-                id="one",
+                id=sid,
+                sid=sid,
                 workspace="/project",
-                sid="chat:1",
                 agent="codex",
+                instruction="x",
+                requested_workspace="",
+                created=1,
+                new_session=False,
                 status="completed",
                 messages=[
-                    dict(seq=1, type="assistant", content="你好🌧abc", clipped=False),
-                    dict(seq=2, type="final", content="done", clipped=False),
+                    dict(seq=1, type="final", content=text, clipped=False, created=1)
                 ],
-                instruction="x",
-            ),
-            dict(
-                id="two",
-                sid="chat:2",
-                agent="codex",
-                status="completed",
-                messages=[dict(seq=1, type="final", content="hidden", clipped=False)],
-            ),
-        ],
-    )
-    listed = await plugin.task_list()
-    assert [r["id"] for r in listed["tasks"]] == ["one"]
-    assert "messages" not in listed["tasks"][0]
-    assert (await plugin.task_detail("one", 1))["messages"] == plugin.panel.records[0][
-        "messages"
-    ][1:]
-    with pytest.raises(HTTPException) as error:
-        await plugin.task_detail("two")
-    assert error.value.status_code == 404
+            )
+        )
     assert (
         json.loads(await plugin.coding_task_status(SimpleNamespace(sid="chat:1")))[0][
             "result"
@@ -186,7 +169,7 @@ async def test_workspace_and_routing(plugin_module, tmp_path, monkeypatch):
         await plugin.task_submit(
             {"sid": "qq:dm", "agent": "codex", "instruction": "bad"}
         )
-    assert failed.value.status_code == 400 and not plugin.panel.records
+    assert failed.value.status_code == 400 and not plugin.panel.active
     with pytest.raises(ValueError):
         plugin._resolve_workspace("qq:dm:1", tmp_path.anchor)
     plugin.plugin_cfg["allow_custom_workspace"] = False
@@ -219,7 +202,7 @@ async def test_websocket_stream(plugin_module, tmp_path, monkeypatch):
             dict(seq=1, type="assistant", content="你好", created=1, clipped=False)
         ],
     )
-    panel.records.extend([record, dict(record, id="other", sid="qq:dm:2")])
+    await panel.save(record, dict(record, id="other", sid="qq:dm:2"))
 
     def verify(token, state):
         if token != state.valid:
@@ -277,11 +260,11 @@ async def test_websocket_stream(plugin_module, tmp_path, monkeypatch):
     ws.app.state.valid = "good"
     worker = asyncio.create_task(plugin.task_stream(ws))
     initial = await ws.read()
-    assert initial["snapshot"] and len(initial["tasks"]) == 1
+    assert initial["type"] == "snapshot" and len(initial["tasks"]) == 1
     assert initial["tasks"][0]["instruction"] == "x" * 160
     assert "你好" not in str(initial) and "messages" not in str(initial)
     ws.incoming.put_nowait("other")
-    assert await ws.read() == {"missing": "other"}
+    assert await ws.read() == {"type": "missing", "id": "other"}
     ws.incoming.put_nowait("abc")
     first = (await ws.read())["detail"]
     assert (
@@ -291,22 +274,24 @@ async def test_websocket_stream(plugin_module, tmp_path, monkeypatch):
     record["messages"].append(
         dict(seq=2, type="assistant", content="🌧", created=2, clipped=False)
     )
-    panel.notify("abc")
+    await panel.save(record, incremental=True)
     delta = await ws.read()
-    assert (
-        list(delta) == ["detail"]
-        and delta["detail"]["messages"] == record["messages"][1:]
-    )
-    assert "instruction" not in delta["detail"] and "result" not in delta["detail"]
+    assert delta["type"] == "messages" and delta["messages"] == record["messages"][1:]
+    assert "instruction" not in delta and "result" not in delta
     record["status"] = "completed"
     record["messages"][-1]["type"] = "final"
     await panel.save(record)
     end = await ws.read()
-    assert end["tasks"][0]["status"] == "completed"
-    assert end["detail"]["messages"] == [] and end["detail"]["final_seq"] == 2
-    panel.records.remove(record)
-    panel.notify()
-    assert (await ws.read())["removed"] == ["abc"]
+    assert end["type"] == "task" and end["task"]["status"] == "completed"
+    final = await ws.read()
+    assert final["messages"] == [] and final["final_seq"] == 2
+    store_module = sys.modules[type(panel.store).__module__]
+    monkeypatch.setattr(store_module, "TASK_LIMIT", 2)
+    await panel.save(dict(record, id="new", status="queued", messages=[], saved_seq=0))
+    created = await ws.read()
+    assert created["type"] == "task" and created["task"]["id"] == "new"
+    assert panel.store.detail("abc") is None
+    assert await ws.read() == {"type": "removed", "id": "abc"}
     ws.incoming.put_nowait(None)
     await asyncio.wait_for(worker, 1)
     assert not panel.listeners
@@ -318,7 +303,7 @@ async def test_websocket_stream(plugin_module, tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_chat_and_status_share_final_message_cap(plugin_module):
+async def test_chat_and_status_share_final_message_cap(plugin_module, tmp_path):
     notices = []
 
     async def publish(sid, chain, is_mentioned):
@@ -340,7 +325,11 @@ async def test_chat_and_status_share_final_message_cap(plugin_module):
             dict(seq=2, type="final", content="🌧" * 1200, clipped=False),
         ],
     )
-    plugin.panel = SimpleNamespace(records=[record], closing=False)
+    record.update(instruction="x", requested_workspace="", created=1, new_session=False)
+    for m in record["messages"]:
+        m["created"] = 1
+    plugin.panel = plugin_module.TaskPanel(plugin, tmp_path / "state")
+    await plugin.panel.save(record)
     await plugin._panel_notice(record)
     status = json.loads(
         await plugin.coding_task_status(SimpleNamespace(sid=record["sid"]))
@@ -348,4 +337,4 @@ async def test_chat_and_status_share_final_message_cap(plugin_module):
     text = status[0]["result"]
     assert len(text) == 1000 and text.endswith("[truncated]")
     assert notices[0].endswith(text) and "progress" not in notices[0]
-    assert (await plugin.task_detail("one", 1))["messages"][0]["content"] == "🌧" * 1200
+    assert plugin.panel.store.detail("one")["messages"][-1]["content"] == "🌧" * 1200
