@@ -256,14 +256,25 @@ async def test_websocket_stream(plugin_module, tmp_path, monkeypatch):
         async def read(self):
             return await asyncio.wait_for(self.outgoing.get(), 1)
 
+    for cookies in ({}, {"kira_token": "bad"}):
+        ws = Socket()
+        ws.cookies = cookies
+        await plugin.task_stream(ws)
+        assert ws.accepted and ws.code == 4003
+        assert ws.outgoing.empty() and not panel.listeners
     ws = Socket()
-    await plugin.task_stream(ws)
-    assert not ws.accepted and ws.code == 1008
     ws.cookies["kira_token"] = "good"
     ws.headers["origin"] = "https://foreign"
     await plugin.task_stream(ws)
-    assert not ws.accepted
+    assert not ws.accepted and ws.code == 1008
     ws.headers["origin"] = "https://host"
+    worker = asyncio.create_task(plugin.task_stream(ws))
+    await ws.read()
+    ws.app.state.valid = "rotated"
+    ws.incoming.put_nowait("abc")
+    await asyncio.wait_for(worker, 1)
+    assert ws.code == 4003 and not panel.listeners and ws.outgoing.empty()
+    ws.app.state.valid = "good"
     worker = asyncio.create_task(plugin.task_stream(ws))
     initial = await ws.read()
     assert initial["snapshot"] and len(initial["tasks"]) == 1

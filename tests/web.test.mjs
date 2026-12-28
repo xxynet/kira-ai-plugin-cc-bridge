@@ -93,6 +93,19 @@ test('session changes isolate drafts and Enter in the session field cannot submi
  } finally {globalThis.setTimeout=timer;}
 });
 
+test('authentication failure stops retries before and after a snapshot',async t=>{
+ const timer=t.mock.method(globalThis,'setTimeout',()=>0);
+ for(const live of [false,true]){
+  const get=installPageFixture();
+  await import('../web/js/app.js?auth='+live);
+  if(live) get.snapshot();
+  get.socket.onclose({code:4003});
+  assert.equal(get('connection').dataset.state,'offline');
+  assert.equal(get('error').textContent,messages.en.authFailed);
+  assert.equal(timer.mock.callCount(),0);
+ }
+});
+
 test('stream applies deltas, resubscribes on reconnect and clears evicted details',async()=>{
  const get=installPageFixture();
  const timer=globalThis.setTimeout;
@@ -113,7 +126,7 @@ test('stream applies deltas, resubscribes on reconnect and clears evicted detail
   get.socket.push({detail:{id:'one',status:'completed',first_seq:2,final_seq:2,messages:[]}});
   assert.equal(get('output').textContent,'🌧');
   assert.equal(get('truncated').hidden,false);
-  get.socket.onclose();
+  get.socket.onclose({code:1006});
   assert.equal(get('connection').dataset.state,'offline');
   reconnect();
   get.snapshot([task]);

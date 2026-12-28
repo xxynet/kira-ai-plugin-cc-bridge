@@ -42,16 +42,21 @@ async def stream_tasks(ws, plugin):
     origin = ws.headers.get("origin")
     token = ws.cookies.get("kira_token")
     scheme = "https" if ws.url.scheme == "wss" else "http"
-    if not token or origin != f"{scheme}://{ws.url.netloc}":
+    if origin != f"{scheme}://{ws.url.netloc}":
         await ws.close(code=1008)
+        return
+    # Browsers cannot read a close code when the handshake is rejected.
+    await ws.accept()
+    try:
+        verify_session_token(token or "", ws.app.state)
+    except HTTPException:
+        await ws.close(code=4003)
         return
     try:
-        verify_session_token(token, ws.app.state)
         panel = plugin._require_panel()
     except HTTPException:
-        await ws.close(code=1008)
+        await ws.close(code=1012)
         return
-    await ws.accept()
     changed = asyncio.Event()
     selected = None
     reset = True

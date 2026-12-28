@@ -262,7 +262,11 @@ function applyContext(context) {
 }
 bridge?.onContext?.(applyContext);
 applyContext(bridge?.getContext?.());
-const subscribe = watchTasks(update, () => {
+const subscribe = watchTasks(update, authFailed => {
   connected = false;
+  if (authFailed) {
+    $('error').dataset.i18n = 'authFailed';
+    $('error').textContent = t('authFailed');
+  }
   renderList();
 });

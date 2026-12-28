@@ -16,8 +16,10 @@ export function watchTasks(onUpdate, onDisconnect) {
       delay = 1000;
       onUpdate(JSON.parse(event.data));
     };
-    socket.onclose = () => {
-      onDisconnect();
+    socket.onclose = ({code}) => {
+      const authFailed = code === 4003;
+      onDisconnect(authFailed);
+      if (authFailed) return;
       setTimeout(connect, delay);
       delay = Math.min(delay * 2, 30000);
     };
