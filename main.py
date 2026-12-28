@@ -279,7 +279,7 @@ class LocalCodingAgentsPlugin(BasePlugin):
         return self.panel
 
     # Host WS auth only reads bearer headers or query tokens. Validate the
-    # iframe's HttpOnly session cookie and origin before subscribing instead.
+    # iframe's HttpOnly session cookie before subscribing instead.
     @register.ws("/tasks", auth=False)
     async def task_stream(self, ws):
         await stream_tasks(ws, self)

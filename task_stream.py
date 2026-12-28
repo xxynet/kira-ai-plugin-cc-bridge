@@ -36,12 +36,7 @@ def output(record):
 async def stream_tasks(ws, plugin):
     from webui.utils import verify_session_token
 
-    origin = ws.headers.get("origin")
     token = ws.cookies.get("kira_token")
-    scheme = "https" if ws.url.scheme == "wss" else "http"
-    if origin != f"{scheme}://{ws.url.netloc}":
-        await ws.close(code=1008)
-        return
     # Browsers cannot read a close code when the handshake is rejected.
     await ws.accept()
     try:

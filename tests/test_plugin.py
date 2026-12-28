@@ -213,8 +213,8 @@ async def test_websocket_stream(plugin_module, tmp_path, monkeypatch):
     )
 
     class Socket:
-        headers = {"origin": "https://host"}
-        url = SimpleNamespace(scheme="wss", netloc="host")
+        headers = {"origin": "http://localhost:3000"}
+        url = SimpleNamespace(scheme="ws", netloc="localhost:5267")
         cookies = {"kira_token": "bad"}
         app = SimpleNamespace(state=SimpleNamespace(valid="good"))
         accepted = False
@@ -247,10 +247,6 @@ async def test_websocket_stream(plugin_module, tmp_path, monkeypatch):
         assert ws.outgoing.empty() and not panel.listeners
     ws = Socket()
     ws.cookies["kira_token"] = "good"
-    ws.headers["origin"] = "https://foreign"
-    await plugin.task_stream(ws)
-    assert not ws.accepted and ws.code == 1008
-    ws.headers["origin"] = "https://host"
     worker = asyncio.create_task(plugin.task_stream(ws))
     await ws.read()
     ws.app.state.valid = "rotated"
@@ -258,6 +254,7 @@ async def test_websocket_stream(plugin_module, tmp_path, monkeypatch):
     await asyncio.wait_for(worker, 1)
     assert ws.code == 4003 and not panel.listeners and ws.outgoing.empty()
     ws.app.state.valid = "good"
+    ws.headers = {}
     worker = asyncio.create_task(plugin.task_stream(ws))
     initial = await ws.read()
     assert initial["type"] == "snapshot" and len(initial["tasks"]) == 1

@@ -108,10 +108,30 @@ function renderDetail() {
     $('failure').textContent = t(r.failure) +
       (Number.isInteger(r.exit_code) ? ' (' + t('exitCode') + ' ' + r.exit_code + ')' : '');
   }
-  $('truncated').hidden = !(r.first_seq > 1 || r.messages.some(m => m.clipped));
-  const text = r.messages.map(m => m.content + (m.clipped ? '…' : '')).join('\n') || t(active(r) ? 'waiting' : 'noOutput');
   if ($('instruction').textContent !== r.instruction) $('instruction').textContent = r.instruction;
-  if ($('output').textContent !== text) $('output').textContent = text;
+  if (!r.lastSeq) $('output').textContent = t(active(r) ? 'waiting' : 'noOutput');
+}
+
+function appendOutput(firstSeq, messages) {
+  const output = $('output');
+  // Each message occupies one text node, including its leading newline.
+  if (firstSeq > 1) $('truncated').hidden = false;
+  if (detail.lastSeq && firstSeq > detail.first_seq) {
+    while (output.firstChild && detail.first_seq < firstSeq) {
+      output.firstChild.remove();
+      detail.first_seq++;
+    }
+    if (output.firstChild) output.firstChild.deleteData(0, 1);
+    else detail.lastSeq = 0;
+  }
+  detail.first_seq = firstSeq;
+  for (const message of messages) {
+    if (message.seq <= detail.lastSeq) continue;
+    if (!detail.lastSeq) output.replaceChildren();
+    output.append((detail.lastSeq ? '\n' : '') + message.content + (message.clipped ? '…' : ''));
+    if (message.clipped) $('truncated').hidden = false;
+    detail.lastSeq = message.seq;
+  }
 }
 
 function draft() {
@@ -174,6 +194,7 @@ function update(data) {
       else tasks[index] = task;
       if (detail?.id === task.id) {
         Object.assign(detail, task, {instruction: detail.instruction});
+        renderDetail();
       }
       break;
     }
@@ -184,26 +205,22 @@ function update(data) {
     case 'missing':
       if (selected === data.id) select(null);
       return;
-    case 'detail':
+    case 'detail': {
       if (data.detail.id !== selected) return;
-      detail = data.detail;
-      renderDetail();
-      return;
-    case 'messages': {
-      if (detail?.id !== data.id) return;
-      detail.first_seq = data.first_seq;
-      const messages = detail.messages.filter(m => m.seq >= data.first_seq);
-      messages.push(...data.messages);
-      if (data.final_seq && messages.at(-1)?.seq === data.final_seq) messages.at(-1).type = 'final';
-      detail.messages = messages;
+      const {messages, ...task} = data.detail;
+      detail = {...task, lastSeq: 0};
+      $('truncated').hidden = true;
+      appendOutput(task.first_seq, messages);
       renderDetail();
       return;
     }
+    case 'messages':
+      if (detail?.id === data.id) appendOutput(data.first_seq, data.messages);
+      return;
     default:
       return;
   }
   renderList();
-  renderDetail();
 }
 
 function showError() { $('error').textContent = t('error'); }

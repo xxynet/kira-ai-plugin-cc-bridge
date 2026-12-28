@@ -35,7 +35,15 @@ function installPageFixture() {
   push(data){this.onmessage({data:JSON.stringify(data)});}
  };
  class Element {
-  constructor(){this.value='';this.textContent='';this.children=[];this.dataset={};}
+  constructor(){this.value='';this.children=[];this.dataset={};}
+  get textContent(){return this.children.map(node=>node.data).join('');}
+  set textContent(value){this.children=[];if(value) this.append(value);}
+  get firstChild(){return this.children[0];}
+  append(data){
+   const node={data,remove:()=>this.children.splice(this.children.indexOf(node),1),
+    deleteData(start,count){this.data=this.data.slice(0,start)+this.data.slice(start+count);}};
+   this.children.push(node);
+  }
   replaceChildren(...children){this.children=children;}
   setAttribute(){}
   showModal(){this.open=true;}
@@ -242,4 +250,43 @@ test('task events maintain wildcard session choices and preserve full instructio
  get.socket.push({type:'removed',id:task.id});
  assert.equal(get('sessions').children.length,1);
  assert.equal(get('detail').hidden,true);
+});
+
+test('stream preserves existing output nodes and skips unrelated detail renders',async()=>{
+ const get=installPageFixture();
+ await import('../web/js/app.js?incremental');
+ const task={id:'a',sid:'A',agent:'codex',status:'running',instruction:'go',created:1};
+ get.snapshot([task]);
+ get('history').children[0].onclick();
+ get.socket.push({type:'detail',detail:{...task,first_seq:1,messages:[]}});
+ const output=get('output');
+ assert.equal(output.textContent,messages.en.waiting);
+ const push=(first_seq,batch)=>get.socket.push({type:'messages',id:'a',first_seq,messages:batch});
+ push(1,[{seq:1,content:'first'}]);
+ const first=output.firstChild;
+ assert.equal(output.textContent,'first');
+ Object.defineProperty(output,'textContent',{
+  configurable:true,
+  get(){assert.fail('read full output');},
+  set(){assert.fail('replaced full output');},
+ });
+ Object.defineProperty(get('status'),'textContent',{
+  configurable:true,set(){assert.fail('redrew current detail');},
+ });
+ push(1,[{seq:2,content:'second'},{seq:3,content:'<html>',clipped:true}]);
+ assert.equal(get('truncated').hidden,false);
+ assert.equal(output.firstChild,first);
+ get.socket.push({type:'task',task:{...task,id:'b'}});
+ get.socket.push({type:'removed',id:'b'});
+ const second=output.children[1];
+ push(2,[{seq:4,content:'last'}]);
+ assert.equal(output.firstChild,second);
+ get.socket.push({type:'messages',id:'a',first_seq:2,final_seq:4,messages:[]});
+ delete get('status').textContent;
+ delete output.textContent;
+ assert.equal(output.textContent,'second\n<html>…\nlast');
+ get.socket.push({type:'task',task:{...task,status:'completed'}});
+ assert.equal(output.firstChild,second);
+ push(7,[{seq:7,content:'new window'}]);
+ assert.equal(output.textContent,'new window');
 });
