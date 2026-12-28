@@ -35,6 +35,7 @@ def task_data(record, *, detail=False):
             k: record[k]
             for k in (
                 "id",
+                "conversation_id",
                 "sid",
                 "agent",
                 "workspace",

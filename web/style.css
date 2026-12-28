@@ -130,7 +130,6 @@ article {padding:32px 0 20px}
 #workspace {flex:1; font-size:13px; color:var(--ink); text-overflow:ellipsis}
 #workspace:focus {box-shadow:0 1px var(--accent)}
 .project-row:has(#workspace[hidden]) {display:none}
-#archived {color:var(--amber); margin-top:12px}
 .bubble {
   width:fit-content; max-width:88%; padding:11px 16px; border-radius:15px;
   white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; line-height:1.75;

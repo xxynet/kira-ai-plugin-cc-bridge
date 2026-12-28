@@ -55,7 +55,7 @@ function installPageFixture() {
  globalThis.document={getElementById:get,documentElement:{},querySelectorAll:()=>[],createElement:()=>new Element()};
  Object.defineProperty(globalThis,'navigator',{configurable:true,value:{language:'en'}});
  globalThis.location={href:'https://host/',protocol:'https:',pathname:'/page/plugin/kira-ai-plugin-cc-bridge/dashboard/'};
- get.snapshot=(tasks=[],sessions=tasks.map(t=>t.sid))=>get.socket.push({type:'snapshot',tasks,sessions,allow_custom_workspace:true});
+ get.snapshot=(tasks=[],sessions=tasks.map(t=>t.sid))=>get.socket.push({type:'snapshot',tasks:tasks.map(task=>({conversation_id:task.id,...task})),sessions,allow_custom_workspace:true});
  return get;
 }
 
@@ -297,34 +297,47 @@ test('stream preserves existing output nodes and skips unrelated detail renders'
  assert.equal(output.textContent,'new window');
 });
 
-test('chat combines turns, separates resets and protects archived conversations',async()=>{
+test('chat combines turns, separates resets and resumes older conversations',async()=>{
  const get=installPageFixture();
  await import('../web/js/app.js?conversations');
  const tasks=['hello','directory','111','fresh','more'].map((instruction,i)=>({
   id:String(i),created:i+1,agent:'codex',sid:'chat:1',workspace:'a',instruction,
-  status:'completed',new_session:i===3,
+  status:'completed',conversation_id:i<3?'older':'newer',new_session:i===3,
  }));
  get.snapshot([...tasks].reverse());
  assert.equal(get('history').children.length,2);
  get('history').children[1].onclick();
  get.socket.push({type:'detail',detail:{...tasks[2],messages:[],turns:tasks.slice(0,2)}});
  assert.equal(get('turns').children.length,2);
- assert.equal(get('submit').disabled,true);
+ assert.equal(get('submit').disabled,false);
+ get('prompt').value='draft in old';
  get('history').children[0].onclick();
+ assert.equal(get('prompt').value,'');
  get.socket.push({type:'detail',detail:{...tasks[4],messages:[],turns:[tasks[3]]}});
  assert.equal(get('turns').children.length,1);
  assert.equal(get('submit').disabled,false);
+ get('history').children[1].onclick();
+ assert.equal(get('prompt').value,'draft in old');
+ let payload;
+ globalThis.fetch=async(url,options)=>{
+  payload=JSON.parse(options.body);
+  return {ok:true,json:async()=>({id:'revisit',conversation_id:'older'})};
+ };
+ await get('compose').onsubmit({preventDefault(){}});
+ assert.equal(payload.conversation_id,'older');
+ get.socket.push({type:'task',task:{...tasks[2],id:'revisit',created:8}});
+ assert.equal(get('history').children.length,2);
 });
 
 test('failed first message stays writable and retains the CLI error after retry',async()=>{
  const get=installPageFixture();
  await import('../web/js/app.js?failed-reset');
- const failed={id:'first',sid:'chat:1',agent:'claude',workspace:'/project',created:1,
+ const failed={id:'first',conversation_id:'failed-chat',sid:'chat:1',agent:'claude',workspace:'/project',created:1,
   instruction:'hello',new_session:true,status:'failed',failure:'cliFailed',exit_code:1};
  get.snapshot([failed]);
  get('history').children[0].onclick();
  get.socket.push({type:'detail',detail:{...failed,messages:[]}});
- assert.equal(get('archived').hidden,true);
+
  assert.equal(get('submit').disabled,false);
  let payload;
  globalThis.fetch=async(url,options)=>{

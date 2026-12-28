@@ -297,6 +297,7 @@ class LocalCodingAgentsPlugin(BasePlugin):
                 payload.get("queue", False),
                 workspace=payload.get("workspace", ""),
                 new_session=payload.get("new_session", False),
+                conversation_id=payload.get("conversation_id"),
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc

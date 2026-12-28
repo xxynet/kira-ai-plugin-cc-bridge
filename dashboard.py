@@ -22,7 +22,7 @@ class TaskPanel:
         self.data = data.resolve()
         self.data.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.data.chmod(0o700)
-        self.store = TaskStore(self.data / "bridge.sqlite3")
+        self.store = TaskStore(self.data / "conversations.sqlite3")
         self.active = {}
         self.workers: dict[tuple[str, str], asyncio.Task] = {}
         self.stopping = set()
@@ -59,7 +59,14 @@ class TaskPanel:
         if not records:
             return
         async with self.store_lock:
-            rows = [self._changes(r) for r in records]
+            rows = [
+                dict(
+                    self._changes(r),
+                    normalized_workspace=queue_key(r)[1],
+                    executable=self.scope(r)[3],
+                )
+                for r in records
+            ]
             operation = (
                 asyncio.to_thread(self.store.append, rows[0])
                 if incremental
@@ -84,10 +91,13 @@ class TaskPanel:
         for key, sid in removed or ():
             self.notify("removed", {"id": key, "sid": sid})
 
-    def identity(self, record):
+    def scope(self, record):
         agent = record["agent"]
         cfg = self.plugin.plugin_cfg.get(agent) or {}
         return (*queue_key(record), agent, str(cfg.get("executable") or agent).strip())
+
+    def identity(self, record):
+        return (*self.scope(record), record["conversation_id"])
 
     def allowed(self, sid):
         if (
@@ -99,9 +109,23 @@ class TaskPanel:
             raise ValueError("Session is not allowed")
 
     async def submit(
-        self, sid, agent, prompt, queue=False, *, workspace="", new_session=False
+        self,
+        sid,
+        agent,
+        prompt,
+        queue=False,
+        *,
+        workspace="",
+        new_session=False,
+        conversation_id=None,
     ):
         self.allowed(sid)
+        if conversation_id is not None and (
+            new_session
+            or not isinstance(conversation_id, str)
+            or len(conversation_id) != 32
+        ):
+            raise ValueError("Invalid conversation ID")
         if (
             not isinstance(new_session, bool)
             or not isinstance(agent, str)
@@ -148,6 +172,11 @@ class TaskPanel:
                 created=time.time(),
                 messages=deque(),
             )
+            if not new_session:
+                conversation_id = await asyncio.to_thread(
+                    self.store.conversation, self.scope(record), conversation_id
+                )
+            record["conversation_id"] = conversation_id or uuid.uuid4().hex
             self.active[record["id"]] = record
             self._prompts[record["id"]] = prompt
             try:
@@ -165,7 +194,12 @@ class TaskPanel:
                 raise
             if key not in self.workers:
                 self.workers[key] = asyncio.create_task(self.run(key))
-            return {"id": record["id"], "status": "queued", "workspace": str(root)}
+            return {
+                "id": record["id"],
+                "conversation_id": record["conversation_id"],
+                "status": "queued",
+                "workspace": str(root),
+            }
 
     def _discard_pending(self, key, reason):
         changed = []
@@ -236,13 +270,7 @@ class TaskPanel:
             await self.save(*self._discard_pending(key, "Queue stopped"))
 
     async def execute(self, record):
-        resume = (
-            None
-            if record["new_session"]
-            else await asyncio.to_thread(
-                self.store.resume, self.identity(record), record
-            )
-        )
+        resume = await asyncio.to_thread(self.store.resume, self.identity(record))
         return await cli.execute(
             self.plugin, record, resume, self._prompts[record["id"]], self.save
         )

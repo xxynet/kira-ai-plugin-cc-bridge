@@ -899,3 +899,42 @@ async def test_retry_failed_reset_keeps_error_and_isolates_old_thread(setup):
     await panel.submit("chat:1", "codex", "continue")
     await finished(panel)
     assert plugin.commands[-1] == ("codex", current)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent", ["codex", "claude"])
+async def test_resume_interleaved_conversations_after_restart(setup, agent):
+    plugin, panel = setup
+
+    async def send(text, **kwargs):
+        result = await panel.submit("chat:1", agent, text, **kwargs)
+        await finished(panel)
+        row = history(panel)[-1]
+        assert result["conversation_id"] == row["conversation_id"]
+        return result["conversation_id"], panel.store.resume(panel.identity(row))
+
+    a, first = await send("A")
+    b, second = await send("B", new_session=True)
+    assert a != b and first and second and first != second
+    panel = TaskPanel(plugin, panel.data)
+    await send("A2", conversation_id=a)
+    assert plugin.commands[-1] == (agent, first)
+    assert [
+        r["instruction"] for r in panel.store.previous_turns(history(panel)[-1])
+    ] == ["A"]
+    await send("B2", conversation_id=b)
+    assert plugin.commands[-1] == (agent, second)
+    assert [
+        r["instruction"] for r in panel.store.previous_turns(history(panel)[-1])
+    ] == ["B"]
+    for sid, target, workspace in [
+        ("chat:2", agent, ""),
+        ("chat:1", agent, "other"),
+        ("chat:1", "claude" if agent == "codex" else "codex", ""),
+    ]:
+        with pytest.raises(ValueError):
+            await panel.submit(
+                sid, target, "wrong", workspace=workspace, conversation_id=a
+            )
+    with pytest.raises(ValueError):
+        await send("bad", conversation_id=a, new_session=True)

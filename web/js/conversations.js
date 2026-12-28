@@ -1,20 +1,13 @@
-// A new conversation starts with the first attempt, even if the CLI fails.
 export function conversations(tasks) {
-  const latest = new Map();
-  const groups = [];
-  for (const task of [...tasks].reverse()) {
-    const key = JSON.stringify([task.sid, task.agent, task.workspace]);
-    let group = latest.get(key);
-    if (!group || task.new_session) {
-      group = {first: task, ids: new Set(), key};
-      groups.push(group);
-      latest.set(key, group);
-    }
+  const groups = new Map();
+  for (const task of tasks) {
+    const key = task.conversation_id;
+    if (!groups.has(key)) groups.set(key, {last: task, ids: new Set()});
+    const group = groups.get(key);
+    group.first = task;
     group.ids.add(task.id);
-    group.last = task;
   }
-  for (const group of groups) group.archived = latest.get(group.key) !== group;
-  return groups.sort((a, b) => b.last.created - a.last.created);
+  return [...groups.values()];
 }
 
 export function failureText(turn, t) {

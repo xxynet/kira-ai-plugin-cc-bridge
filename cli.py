@@ -233,7 +233,7 @@ def consume(plugin, record, line, sessions, agent):
     )
     if isinstance(session_id, str):
         try:
-            sessions[agent] = str(uuid.UUID(session_id))
+            record["cli_session_id"] = sessions[agent] = str(uuid.UUID(session_id))
         except ValueError:
             pass
     if kind in {"error", "turn.failed"} or payload.get("is_error"):

@@ -125,6 +125,7 @@ async def test_tool_scope(plugin_module, tmp_path):
         await plugin.panel.save(
             dict(
                 id=sid,
+                conversation_id=sid,
                 sid=sid,
                 workspace="/project",
                 agent="codex",
@@ -190,6 +191,7 @@ async def test_websocket_stream(plugin_module, tmp_path, monkeypatch):
     panel = plugin.panel = plugin_module.TaskPanel(plugin, tmp_path / "stream")
     record = dict(
         id="abc",
+        conversation_id="abc",
         sid="qq:dm:1",
         agent="codex",
         created=1,
@@ -202,7 +204,9 @@ async def test_websocket_stream(plugin_module, tmp_path, monkeypatch):
             dict(seq=1, type="assistant", content="你好", created=1, clipped=False)
         ],
     )
-    await panel.save(record, dict(record, id="other", sid="qq:dm:2"))
+    await panel.save(
+        record, dict(record, id="other", conversation_id="other", sid="qq:dm:2")
+    )
 
     def verify(token, state):
         if token != state.valid:
@@ -313,6 +317,7 @@ async def test_chat_and_status_share_final_message_cap(plugin_module, tmp_path):
     plugin.max_output_chars = 1000
     record = dict(
         id="one",
+        conversation_id="one",
         agent="codex",
         sid="qq:dm:1",
         workspace="/work",

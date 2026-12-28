@@ -8,7 +8,7 @@ const bridge = globalThis.PluginPageContext;
 let lang = navigator.language.startsWith('zh') ? 'zh' : 'en';
 let selected = null, detail = null, generation = 0;
 let busy = false, connected = null, tasks = [], sessions = [];
-let historyKey, sessionKey, archived = false;
+let historyKey, sessionKey, conversationId = null;
 const drafts = new Map();
 let draftSession = '';
 const t = key => messages[lang][key] || key;
@@ -61,8 +61,6 @@ function renderList() {
   if (key === historyKey) return;
   historyKey = key;
   const groups = conversations(visible);
-  archived = groups.some(group => group.ids.has(selected) && group.archived);
-  $('archived').hidden = !archived;
   updateSubmit();
   $('count').textContent = groups.length;
   $('no-history').hidden = visible.length > 0;
@@ -95,7 +93,7 @@ function renderList() {
 }
 
 function updateSubmit() {
-  $('submit').disabled = busy || archived;
+  $('submit').disabled = busy;
 }
 
 let fresh = false;
@@ -105,6 +103,11 @@ function setFresh(value) {
 }
 
 $('new-session').onclick = () => {
+  if (conversationId) {
+    saveDraft();
+    conversationId = null;
+    $('prompt').value = '';
+  }
   setFresh(true);
   $('error').textContent = '';
   select(null);
@@ -171,23 +174,29 @@ function draft() {
     workspace: $('workspace').hidden ? '' : $('workspace').value.trim(), new_session: fresh};
 }
 
+function draftKey() {
+  return JSON.stringify([draftSession, conversationId]);
+}
+
+function saveDraft() {
+  const previous = draft();
+  if (previous.instruction) drafts.set(draftKey(), previous);
+  else drafts.delete(draftKey());
+}
+
 function switchSession(value, id = null, task = null) {
   const sid = value.trim();
-  if (sid !== draftSession) {
-    const previous = draft();
-    if (previous.instruction) drafts.set(draftSession, previous);
-    else drafts.delete(draftSession);
+  const next = task?.conversation_id ?? null;
+  if (sid !== draftSession || next !== conversationId || task) {
+    const pendingNew = fresh && !$('prompt').value;
+    saveDraft();
     draftSession = sid;
-    const saved = drafts.get(sid);
+    conversationId = next;
+    const saved = drafts.get(draftKey());
     $('prompt').value = saved?.instruction || '';
-    agentPicker.set(saved?.agent || 'codex');
-    $('workspace').value = saved?.workspace || '';
-    setFresh(saved?.new_session ?? (fresh && !previous.instruction));
-  }
-  if (task) setFresh(false);
-  if (task && !$('prompt').value) {
-    agentPicker.set(task.agent);
-    $('workspace').value = $('workspace').hidden ? '' : (task.requested_workspace || '');
+    agentPicker.set(task?.agent || saved?.agent || 'codex');
+    $('workspace').value = $('workspace').hidden ? '' : (task?.requested_workspace ?? saved?.workspace ?? '');
+    setFresh(!task && (saved?.new_session ?? pendingNew));
   }
   $('session').value = value;
   select(id);
@@ -196,6 +205,7 @@ function switchSession(value, id = null, task = null) {
 function resetSelection(id) {
   generation++;
   selected = id;
+  if (!id) conversationId = null;
   detail = null;
   $('reader').scrollTop = 0;
   renderList();
@@ -224,8 +234,7 @@ function update(data) {
       const index = tasks.findIndex(r => r.id === task.id);
       if (index < 0) tasks.unshift(task);
       else tasks[index] = task;
-      if (detail?.turns?.length && task.id !== selected && task.sid === detail.sid &&
-          task.agent === detail.agent && task.workspace === detail.workspace &&
+      if (detail?.turns?.length && task.id !== selected && task.conversation_id === detail.conversation_id &&
           task.created < detail.created && !active(task)) subscribe(selected);
       if (detail?.id === task.id) {
         Object.assign(detail, task, {instruction: detail.instruction});
@@ -281,7 +290,7 @@ $('prompt').onkeydown = e => {
 };
 $('compose').onsubmit = async e => {
   e.preventDefault();
-  if (busy || archived) return;
+  if (busy) return;
   $('error').textContent = '';
   const submittedGeneration = generation;
   const sid = $('session').value.trim();
@@ -290,15 +299,17 @@ $('compose').onsubmit = async e => {
     return;
   }
   const submitted = draft();
+  const key = draftKey();
   busy = $('submit').disabled = $('new-session').disabled = true;
   try {
-    const r = await api('/tasks', {sid, ...submitted, queue: true});
-    if (draftSession === sid && JSON.stringify(draft()) === JSON.stringify(submitted)) {
+    const r = await api('/tasks', {sid, ...submitted, queue: true, conversation_id: conversationId ?? undefined});
+    if (draftKey() === key && JSON.stringify(draft()) === JSON.stringify(submitted)) {
       $('prompt').value = '';
     }
     if (submittedGeneration === generation) setFresh(false);
-    if (JSON.stringify(drafts.get(sid)) === JSON.stringify(submitted)) drafts.delete(sid);
+    if (JSON.stringify(drafts.get(key)) === JSON.stringify(submitted)) drafts.delete(key);
     if (submittedGeneration === generation) {
+      conversationId = r.conversation_id;
       select(r.id);
     }
   } catch (err) {
