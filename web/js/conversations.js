@@ -1,4 +1,4 @@
-// The CLI resumes the last successful thread per chat, agent and workspace.
+// A new conversation starts with the first attempt, even if the CLI fails.
 export function conversations(tasks) {
   const latest = new Map();
   const groups = [];
@@ -8,15 +8,18 @@ export function conversations(tasks) {
     if (!group || task.new_session) {
       group = {first: task, ids: new Set(), key};
       groups.push(group);
-      if (!task.new_session || ['completed', 'running', 'queued'].includes(task.status)) {
-        latest.set(key, group);
-      }
+      latest.set(key, group);
     }
     group.ids.add(task.id);
     group.last = task;
   }
   for (const group of groups) group.archived = latest.get(group.key) !== group;
   return groups.sort((a, b) => b.last.created - a.last.created);
+}
+
+export function failureText(turn, t) {
+  return t(turn.failure) +
+    (Number.isInteger(turn.exit_code) ? ' (' + t('exitCode') + ' ' + turn.exit_code + ')' : '');
 }
 
 export function renderTurns(container, turns, t, formatDate) {
@@ -33,7 +36,15 @@ export function renderTurns(container, turns, t, formatDate) {
     answer.className = 'bubble assistant';
     answer.dir = 'auto';
     answer.textContent = turn.reply ? turn.reply + (turn.clipped ? '…' : '') : t(turn.status);
-    row.replaceChildren(question, label, answer);
+    const parts = [question, label];
+    if (turn.status === 'failed' && turn.failure) {
+      const error = document.createElement('p');
+      error.className = 'turn-error';
+      error.textContent = failureText(turn, t);
+      parts.push(error);
+    }
+    if (turn.reply || parts.length === 2) parts.push(answer);
+    row.replaceChildren(...parts);
     return row;
   }));
 }

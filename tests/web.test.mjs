@@ -315,3 +315,31 @@ test('chat combines turns, separates resets and protects archived conversations'
  assert.equal(get('turns').children.length,1);
  assert.equal(get('submit').disabled,false);
 });
+
+test('failed first message stays writable and retains the CLI error after retry',async()=>{
+ const get=installPageFixture();
+ await import('../web/js/app.js?failed-reset');
+ const failed={id:'first',sid:'chat:1',agent:'claude',workspace:'/project',created:1,
+  instruction:'hello',new_session:true,status:'failed',failure:'cliFailed',exit_code:1};
+ get.snapshot([failed]);
+ get('history').children[0].onclick();
+ get.socket.push({type:'detail',detail:{...failed,messages:[]}});
+ assert.equal(get('archived').hidden,true);
+ assert.equal(get('submit').disabled,false);
+ let payload;
+ globalThis.fetch=async(url,options)=>{
+  payload=JSON.parse(options.body);
+  return {ok:true,json:async()=>({id:'retry'})};
+ };
+ get('prompt').value='try again';
+ await get('compose').onsubmit({preventDefault(){}});
+ assert.equal(payload.new_session,false);
+ const retry={...failed,id:'retry',new_session:false,status:'completed',created:2};
+ get.socket.push({type:'task',task:retry});
+ get.socket.push({type:'detail',detail:{...retry,messages:[],turns:[{...failed,reply:'model unavailable'}]}});
+ assert.equal(get('history').children.length,1);
+ const parts=get('turns').children[0].children;
+ assert.equal(parts[2].textContent,messages.en.cliFailed+' (exit code 1)');
+ assert.equal(parts[3].textContent,'model unavailable');
+ assert.equal(get('submit').disabled,false);
+});

@@ -1,4 +1,4 @@
-import {conversations, renderTurns} from './conversations.js';
+import {conversations, failureText, renderTurns} from './conversations.js';
 import {picker} from './picker.js';
 import {api, watchTasks} from './api.js';
 import {messages} from './i18n.js';
@@ -130,8 +130,7 @@ function renderDetail() {
   $('task-time').textContent = formatDate(r.created, true);
   $('failure').hidden = !(r.status === 'failed' && r.failure);
   if (!$('failure').hidden) {
-    $('failure').textContent = t(r.failure) +
-      (Number.isInteger(r.exit_code) ? ' (' + t('exitCode') + ' ' + r.exit_code + ')' : '');
+    $('failure').textContent = failureText(r, t);
   }
   if ($('instruction').textContent !== r.instruction) $('instruction').textContent = r.instruction;
   if (!r.lastSeq) $('output').textContent = t(active(r) ? 'waiting' : 'noOutput');

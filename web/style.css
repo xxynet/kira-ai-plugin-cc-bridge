@@ -145,7 +145,8 @@ article {padding:32px 0 20px}
 }
 .turn-label, h3 {margin:16px 0 6px; color:var(--muted); font-size:12px; font-weight:500; gap:7px}
 h3 svg {color:var(--accent); width:16px; height:16px}
-#failure, #error {color:var(--red)}
+.turn-error {margin-bottom:8px}
+.turn-error, #failure, #error {color:var(--red)}
 #truncated {color:var(--amber)}
 .hint {font-size:12px; color:var(--muted); margin-top:10px}
 footer {width:calc(100% - 2 * var(--gutter)); padding:14px 0 20px}

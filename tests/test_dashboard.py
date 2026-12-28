@@ -869,3 +869,33 @@ async def test_conversation_history_boundaries(setup):
         "fresh"
     ]
     assert panel.store.summaries()[1]["new_session"]
+
+
+@pytest.mark.asyncio
+async def test_retry_failed_reset_keeps_error_and_isolates_old_thread(setup):
+    plugin, panel = setup
+    success = plugin.script
+    await panel.submit("chat:1", "codex", "old")
+    await finished(panel)
+    plugin.script = "import sys; sys.stdin.read(); sys.exit(1)"
+    for prompt in ("reset", "retry"):
+        await panel.submit("chat:1", "codex", prompt, new_session=prompt == "reset")
+        await finished(panel)
+    plugin.script = success
+    panel = TaskPanel(plugin, panel.data)
+    await panel.submit("chat:1", "codex", "try again")
+    await finished(panel)
+    assert all(resume is None for _, resume in plugin.commands)
+    last = history(panel)[-1]
+    turns = panel.store.previous_turns(last)
+    assert [r["instruction"] for r in turns] == ["reset", "retry"]
+    assert all(r["failure"] == "cliFailed" and r["exit_code"] == 1 for r in turns)
+    current = panel.store.resume(panel.identity(last))
+    assert current
+    plugin.script = "import sys; sys.stdin.read(); sys.exit(1)"
+    await panel.submit("chat:1", "codex", "ordinary failure")
+    await finished(panel)
+    plugin.script = success
+    await panel.submit("chat:1", "codex", "continue")
+    await finished(panel)
+    assert plugin.commands[-1] == ("codex", current)

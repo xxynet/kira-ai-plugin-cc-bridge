@@ -80,7 +80,7 @@ class TaskStore:
             db.row_factory = sqlite3.Row
             rows = db.execute(
                 """
-                SELECT instruction,created,status,new_session,
+                SELECT instruction,created,status,new_session,failure,exit_code,
                     (SELECT content FROM messages WHERE task_id=t.id
                      ORDER BY seq DESC LIMIT 1) AS reply,
                     (SELECT clipped FROM messages WHERE task_id=t.id
@@ -93,12 +93,6 @@ class TaskStore:
             )
             turns = []
             for row in rows:
-                if row["new_session"] and row["status"] not in (
-                    "completed",
-                    "running",
-                    "queued",
-                ):
-                    continue
                 turns.append(dict(row))
                 if row["new_session"]:
                     break
@@ -119,8 +113,21 @@ class TaskStore:
                 for row in reversed(rows)
             ]
 
-    def resume(self, identity):
+    def resume(self, identity, record=None):
         with closing(sqlite3.connect(self.path)) as db:
+            if record is not None:
+                # A failed reset leaves the older CLI mapping intact. Ignore it
+                # until a turn in the new conversation completes successfully.
+                boundary = db.execute(
+                    """SELECT status FROM tasks
+                    WHERE sid=? AND workspace=? AND agent=?
+                      AND seq < (SELECT seq FROM tasks WHERE id=?)
+                      AND (new_session=1 OR status='completed')
+                    ORDER BY seq DESC LIMIT 1""",
+                    (record["sid"], record["workspace"], record["agent"], record["id"]),
+                ).fetchone()
+                if boundary and boundary[0] != "completed":
+                    return None
             row = db.execute(
                 """SELECT session_id FROM sessions
                 WHERE sid=? AND workspace=? AND agent=? AND executable=?""",

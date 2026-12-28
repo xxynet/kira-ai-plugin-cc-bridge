@@ -239,7 +239,9 @@ class TaskPanel:
         resume = (
             None
             if record["new_session"]
-            else await asyncio.to_thread(self.store.resume, self.identity(record))
+            else await asyncio.to_thread(
+                self.store.resume, self.identity(record), record
+            )
         )
         return await cli.execute(
             self.plugin, record, resume, self._prompts[record["id"]], self.save
