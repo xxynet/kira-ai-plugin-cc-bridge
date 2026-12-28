@@ -94,7 +94,13 @@ async def test_queue_resume_isolation_and_restart(setup):
         await panel.submit("chat:1", "codex", "duplicate")
     with pytest.raises(ValueError):
         await panel.submit("chat:1", "claude", "wrong", queue=True)
-    await panel.submit("chat:1", "codex", "two", queue=True)
+    await panel.submit(
+        "chat:1",
+        "codex",
+        "two",
+        queue=True,
+        conversation_id=history(panel)[0]["conversation_id"],
+    )
     await panel.submit("chat:2", "codex", "other")
     await finished(panel)
     first_id = panel.store.resume(panel.identity(history(panel)[0]))
@@ -108,7 +114,12 @@ async def test_queue_resume_isolation_and_restart(setup):
     assert plugin.commands.count(("codex", None)) == 2
     assert not (panel.data / "workspaces").exists()
     reloaded = TaskPanel(plugin, panel.data)
-    await reloaded.submit("chat:1", "codex", "after restart")
+    await reloaded.submit(
+        "chat:1",
+        "codex",
+        "after restart",
+        conversation_id=history(panel)[0]["conversation_id"],
+    )
     await finished(reloaded)
     assert plugin.commands[-1] == ("codex", first_id)
 
@@ -312,12 +323,22 @@ async def test_live_output_and_missing_id_fail_closed(setup):
     assert history(panel)[0]["status"] == "running"
     assert history(panel)[0]["messages"][0]["content"] == "你好🌧"
     await finished(panel)
-    await panel.submit("chat:1", "codex", "follow up")
+    await panel.submit(
+        "chat:1",
+        "codex",
+        "follow up",
+        conversation_id=history(panel)[0]["conversation_id"],
+    )
     await finished(panel)
     assert history(panel)[-1]["status"] == "failed"
     assert len(plugin.commands) == 1
     plugin.plugin_cfg = {"changed": True}
-    await panel.submit("chat:1", "codex", "new configuration")
+    await panel.submit(
+        "chat:1",
+        "codex",
+        "new configuration",
+        conversation_id=history(panel)[0]["conversation_id"],
+    )
     await finished(panel)
     assert history(panel)[-1]["failure"] == "missingSession"
     await panel.submit("chat:1", "codex", "reset", new_session=True)
@@ -424,7 +445,13 @@ async def test_project_resume_and_reset(setup):
         await finished(panel)
     first = panel.store.resume(panel.identity(history(panel)[0]))
     plugin.plugin_cfg = {"timeout_seconds": 18, "claude": {"model": "unrelated"}}
-    await panel.submit("chat:1", "codex", "continue", workspace="./a")
+    await panel.submit(
+        "chat:1",
+        "codex",
+        "continue",
+        workspace="./a",
+        conversation_id=history(panel)[0]["conversation_id"],
+    )
     await finished(panel)
     assert plugin.commands == [("codex", None), ("codex", None), ("codex", first)]
     await panel.submit("chat:1", "codex", "reset", workspace="a", new_session=True)
@@ -528,7 +555,7 @@ async def test_sqlite_transaction_rollback_and_retry(setup):
 
 
 @pytest.mark.asyncio
-async def test_history_eviction_persists_in_order(setup):
+async def test_history_over_100_persists_in_order(setup):
     plugin, panel = setup
     await panel.submit("chat:1", "codex", "first")
     await finished(panel)
@@ -539,23 +566,22 @@ async def test_history_eviction_persists_in_order(setup):
     reloaded = TaskPanel(plugin, panel.data)
     with closing(sqlite3.connect(panel.store.path)) as db:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert db.execute("SELECT count(*) FROM messages").fetchone() == (100,)
-    assert len(history(reloaded)) == 100
-    assert history(reloaded)[0]["id"] == "0"
+        assert db.execute("SELECT count(*) FROM messages").fetchone() == (101,)
+    assert len(history(reloaded)) == 101
+    assert history(reloaded)[0]["id"] == first["id"]
     assert history(reloaded)[-1]["messages"][0]["content"] == "newest"
     assert not panel.active and not reloaded.active
 
 
 @pytest.mark.asyncio
-async def test_missing_uuid_survives_history_eviction_and_restart(setup):
+async def test_missing_uuid_survives_restart(setup):
     plugin, panel = setup
     plugin.script = "import sys; sys.stdin.read()"
     await panel.submit("chat:1", "codex", "first")
     await finished(panel)
-    with closing(sqlite3.connect(panel.store.path)) as db, db:
-        db.execute("DELETE FROM tasks")
+    cid = history(panel)[0]["conversation_id"]
     reloaded = TaskPanel(plugin, panel.data)
-    await reloaded.submit("chat:1", "codex", "second")
+    await reloaded.submit("chat:1", "codex", "second", conversation_id=cid)
     await finished(reloaded)
     assert len(plugin.commands) == 1
     assert "session ID is unavailable" in plugin.notices[-1]["result"]
@@ -699,10 +725,15 @@ async def test_over_100_chats_keep_independent_sessions(setup, monkeypatch):
     for i in range(101):
         await panel.submit(f"qq:dm:{i}", "codex", "run")
         await finished(panel)
-    assert len(history(panel)) == 100
+    assert len(history(panel)) == 101
     assert history(panel)[-1]["status"] == "completed"
     with closing(sqlite3.connect(panel.store.path)) as db:
         assert db.execute("SELECT count(*) FROM sessions").fetchone() == (101,)
+    oldest = history(panel)[0]
+    await panel.delete_conversation(
+        oldest["conversation_id"], oldest["sid"], oldest["id"], False
+    )
+    assert panel.store.detail(oldest["id"]) is None
 
 
 @pytest.mark.asyncio
@@ -843,3 +874,210 @@ async def test_restart_and_previews_skip_message_history(setup, monkeypatch):
     assert preview["instruction"] == "x" * 160
     assert not any("FROM MESSAGES" in sql.upper() for sql in statements)
     assert reloaded.store.detail(preview["id"])["messages"][0]["content"] == "x" * 400
+
+
+@pytest.mark.asyncio
+async def test_conversation_history_boundaries(setup):
+    _, panel = setup
+    ids = {}
+    for prompt, project, fresh in [
+        ("hello", "a", False),
+        ("other", "b", False),
+        ("directory", "a", False),
+        ("111", "a", False),
+        ("fresh", "a", True),
+        ("more", "a", False),
+    ]:
+        result = await panel.submit(
+            "chat:1",
+            "codex",
+            prompt,
+            workspace=project,
+            new_session=fresh,
+            conversation_id=None if fresh else ids.get(project),
+        )
+        ids[project] = result["conversation_id"]
+        await finished(panel)
+    records = history(panel)
+    prior = panel.store.previous_turns(records[3])
+    assert [row["instruction"] for row in prior] == ["hello", "directory"]
+    assert prior[0]["reply"].strip() == "hello"
+    assert panel.store.previous_turns(records[4]) == []
+    assert [r["instruction"] for r in panel.store.previous_turns(records[5])] == [
+        "fresh"
+    ]
+    assert panel.store.summaries()[1]["new_session"]
+
+
+@pytest.mark.asyncio
+async def test_retry_failed_reset_keeps_error_and_isolates_old_thread(setup):
+    plugin, panel = setup
+    success = plugin.script
+    await panel.submit("chat:1", "codex", "old")
+    await finished(panel)
+    plugin.script = "import sys; sys.stdin.read(); sys.exit(1)"
+    for prompt in ("reset", "retry"):
+        await panel.submit(
+            "chat:1",
+            "codex",
+            prompt,
+            conversation_id=None
+            if prompt == "reset"
+            else history(panel)[-1]["conversation_id"],
+        )
+        await finished(panel)
+    plugin.script = success
+    panel = TaskPanel(plugin, panel.data)
+    await panel.submit(
+        "chat:1",
+        "codex",
+        "try again",
+        conversation_id=history(panel)[-1]["conversation_id"],
+    )
+    await finished(panel)
+    assert all(resume is None for _, resume in plugin.commands)
+    last = history(panel)[-1]
+    turns = panel.store.previous_turns(last)
+    assert [r["instruction"] for r in turns] == ["reset", "retry"]
+    assert all(r["failure"] == "cliFailed" and r["exit_code"] == 1 for r in turns)
+    current = panel.store.resume(panel.identity(last))
+    assert current
+    plugin.script = "import sys; sys.stdin.read(); sys.exit(1)"
+    await panel.submit(
+        "chat:1",
+        "codex",
+        "ordinary failure",
+        conversation_id=history(panel)[-1]["conversation_id"],
+    )
+    await finished(panel)
+    plugin.script = success
+    await panel.submit(
+        "chat:1",
+        "codex",
+        "continue",
+        conversation_id=history(panel)[-1]["conversation_id"],
+    )
+    await finished(panel)
+    assert plugin.commands[-1] == ("codex", current)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent", ["codex", "claude"])
+async def test_resume_interleaved_conversations_after_restart(setup, agent):
+    plugin, panel = setup
+
+    async def send(text, **kwargs):
+        result = await panel.submit("chat:1", agent, text, **kwargs)
+        await finished(panel)
+        row = history(panel)[-1]
+        assert result["conversation_id"] == row["conversation_id"]
+        return result["conversation_id"], panel.store.resume(panel.identity(row))
+
+    a, first = await send("A")
+    b, second = await send("B")
+    assert plugin.commands[-1] == (agent, None)
+    assert a != b and first and second and first != second
+    panel = TaskPanel(plugin, panel.data)
+    await send("A2", conversation_id=a)
+    assert plugin.commands[-1] == (agent, first)
+    assert [
+        r["instruction"] for r in panel.store.previous_turns(history(panel)[-1])
+    ] == ["A"]
+    await send("B2", conversation_id=b)
+    assert plugin.commands[-1] == (agent, second)
+    assert [
+        r["instruction"] for r in panel.store.previous_turns(history(panel)[-1])
+    ] == ["B"]
+    for sid, target, workspace in [
+        ("chat:2", agent, ""),
+        ("chat:1", agent, "other"),
+        ("chat:1", "claude" if agent == "codex" else "codex", ""),
+    ]:
+        with pytest.raises(ValueError):
+            await panel.submit(
+                sid, target, "wrong", workspace=workspace, conversation_id=a
+            )
+    with pytest.raises(ValueError):
+        await send("bad", conversation_id=a, new_session=True)
+
+
+@pytest.mark.asyncio
+async def test_delete_only_selected_conversation(setup, monkeypatch):
+    plugin, panel = setup
+    calls = []
+    monkeypatch.setattr(
+        sys.modules[TaskPanel.__module__],
+        "delete_native",
+        lambda *args: calls.append(args),
+    )
+    first = await panel.submit("chat:1", "codex", "first")
+    await finished(panel)
+    last = await panel.submit(
+        "chat:1", "codex", "next", conversation_id=history(panel)[-1]["conversation_id"]
+    )
+    await finished(panel)
+    other = await panel.submit("chat:1", "codex", "keep", new_session=True)
+    await finished(panel)
+    cid = first["conversation_id"]
+    events = []
+    panel.listeners.add(lambda *event: events.append(event))
+    with pytest.raises(LookupError):
+        await panel.delete_conversation(cid, "chat:1", first["id"], True)
+    with pytest.raises(LookupError):
+        await panel.delete_conversation(cid, "chat:2", last["id"], True)
+    with pytest.raises(ValueError):
+        await panel.delete_conversation(cid, "denied", last["id"], True)
+    await panel.delete_conversation(cid, "chat:1", last["id"], False)
+    assert not calls and events == [
+        ("deleted", {"sid": "chat:1", "conversation_id": cid})
+    ]
+    assert [r["id"] for r in history(panel)] == [other["id"]]
+    with closing(sqlite3.connect(panel.store.path)) as db:
+        assert db.execute("SELECT task_id FROM messages").fetchall() == [(other["id"],)]
+        assert db.execute("SELECT conversation_id FROM sessions").fetchall() == [
+            (other["conversation_id"],)
+        ]
+    assert (plugin.root).is_dir()
+    with pytest.raises(ValueError):
+        await panel.submit("chat:1", "codex", "stale", conversation_id=cid)
+
+
+@pytest.mark.asyncio
+async def test_native_delete_busy_and_failure(setup, monkeypatch):
+    _, panel = setup
+    target = await panel.submit("chat:1", "codex", "first")
+    args = target["conversation_id"], "chat:1", target["id"], True
+    with pytest.raises(LookupError):
+        await panel.delete_conversation(*args)
+    await finished(panel)
+    sid = history(panel)[0]["cli_session_id"]
+    native = importlib.import_module(".native_sessions", spec.name)
+    from unittest.mock import Mock
+
+    command = Mock()
+    command.return_value.returncode = 1
+    monkeypatch.setattr(native.subprocess, "run", command)
+    with pytest.raises(RuntimeError):
+        await panel.delete_conversation(*args)
+    assert history(panel)[0]["id"] == target["id"]
+    assert command.call_args.args[0] == ["codex", "delete", "--force", sid]
+    command.return_value.returncode = 0
+    await panel.delete_conversation(*args)
+    assert history(panel) == []
+
+
+def test_claude_transcript_deletion(tmp_path, monkeypatch):
+    native = importlib.import_module(".native_sessions", spec.name)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    project = tmp_path / "projects" / "example"
+    project.mkdir(parents=True)
+    sid = str(uuid.uuid4())
+    target = project / (sid + ".jsonl")
+    keep = project / "other.jsonl"
+    keep.write_text("untouched")
+    target.write_text(json.dumps({"sessionId": sid, "cwd": str(tmp_path)}))
+    with pytest.raises(LookupError):
+        native.delete_native("claude", "claude", "mismatch", [sid])
+    assert target.exists()
+    native.delete_native("claude", "claude", os.path.normcase(str(tmp_path)), [sid])
+    assert not target.exists() and keep.read_text() == "untouched"

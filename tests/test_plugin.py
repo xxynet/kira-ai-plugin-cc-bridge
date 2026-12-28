@@ -110,6 +110,7 @@ def test_all_routes_reuse_default_host_auth(plugin_module):
             "task_page",
             "task_submit",
             "task_cancel",
+            "conversation_delete",
         )
     ]
     assert all(method.registration[2].get("auth", True) for method in methods)
@@ -125,6 +126,7 @@ async def test_tool_scope(plugin_module, tmp_path):
         await plugin.panel.save(
             dict(
                 id=sid,
+                conversation_id=sid,
                 sid=sid,
                 workspace="/project",
                 agent="codex",
@@ -176,9 +178,9 @@ async def test_workspace_and_routing(plugin_module, tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         plugin._resolve_workspace("qq:dm:1", "api")
     for tool in (plugin.run_codex, plugin.run_claude_code, plugin.append_coding_task):
-        assert {"workspace", "new_session"} <= tool.registration[1][2][
-            "properties"
-        ].keys()
+        assert {"workspace", "new_session", "conversation_id"} <= tool.registration[1][
+            2
+        ]["properties"].keys()
 
 
 @pytest.mark.asyncio
@@ -190,6 +192,7 @@ async def test_websocket_stream(plugin_module, tmp_path, monkeypatch):
     panel = plugin.panel = plugin_module.TaskPanel(plugin, tmp_path / "stream")
     record = dict(
         id="abc",
+        conversation_id="abc",
         sid="qq:dm:1",
         agent="codex",
         created=1,
@@ -202,7 +205,9 @@ async def test_websocket_stream(plugin_module, tmp_path, monkeypatch):
             dict(seq=1, type="assistant", content="你好", created=1, clipped=False)
         ],
     )
-    await panel.save(record, dict(record, id="other", sid="qq:dm:2"))
+    await panel.save(
+        record, dict(record, id="other", conversation_id="other", sid="qq:dm:2")
+    )
 
     def verify(token, state):
         if token != state.valid:
@@ -282,13 +287,10 @@ async def test_websocket_stream(plugin_module, tmp_path, monkeypatch):
     assert end["type"] == "task" and end["task"]["status"] == "completed"
     final = await ws.read()
     assert final["messages"] == [] and final["final_seq"] == 2
-    store_module = sys.modules[type(panel.store).__module__]
-    monkeypatch.setattr(store_module, "TASK_LIMIT", 2)
     await panel.save(dict(record, id="new", status="queued", messages=[], saved_seq=0))
     created = await ws.read()
     assert created["type"] == "task" and created["task"]["id"] == "new"
-    assert panel.store.detail("abc") is None
-    assert await ws.read() == {"type": "removed", "id": "abc"}
+    assert panel.store.detail("abc") is not None
     ws.incoming.put_nowait(None)
     await asyncio.wait_for(worker, 1)
     assert not panel.listeners
@@ -313,6 +315,7 @@ async def test_chat_and_status_share_final_message_cap(plugin_module, tmp_path):
     plugin.max_output_chars = 1000
     record = dict(
         id="one",
+        conversation_id="one",
         agent="codex",
         sid="qq:dm:1",
         workspace="/work",
@@ -335,3 +338,38 @@ async def test_chat_and_status_share_final_message_cap(plugin_module, tmp_path):
     assert len(text) == 1000 and text.endswith("[truncated]")
     assert notices[0].endswith(text) and "progress" not in notices[0]
     assert plugin.panel.store.detail("one")["messages"][-1]["content"] == "🌧" * 1200
+
+
+@pytest.mark.asyncio
+async def test_dashboard_sessions(plugin_module):
+    from unittest.mock import AsyncMock
+    from types import SimpleNamespace
+    from importlib import import_module
+
+    stream = import_module(".task_stream", plugin_module.__package__)
+    ctx = SimpleNamespace(
+        session_mgr=SimpleNamespace(
+            get_sessions=AsyncMock(
+                return_value=[
+                    SimpleNamespace(sid="qq:dm:1"),
+                    SimpleNamespace(sid="invalid"),
+                ]
+            )
+        ),
+        message_history=SimpleNamespace(
+            list_sessions=AsyncMock(
+                return_value=[
+                    SimpleNamespace(session_id="qq:dm:1"),
+                    SimpleNamespace(session_id="qq:gm:2"),
+                ]
+            )
+        ),
+    )
+    plugin = plugin_module.LocalCodingAgentsPlugin(ctx, {})
+    plugin.allowed_sessions = {"*", "qq:dm:3"}
+    assert await stream.dashboard_sessions(plugin) == ["qq:dm:1", "qq:dm:3", "qq:gm:2"]
+    ctx.session_mgr.get_sessions.assert_awaited_once_with(include_content=False)
+    plugin.allowed_sessions = {"qq:dm:1"}
+    assert await stream.dashboard_sessions(plugin) == ["qq:dm:1"]
+    plugin.allowed_sessions.clear()
+    assert await stream.dashboard_sessions(plugin) == []

@@ -1,3 +1,5 @@
+import {conversations, failureText, renderTurns} from './conversations.js';
+import {picker} from './picker.js';
 import {api, watchTasks} from './api.js';
 import {messages} from './i18n.js';
 
@@ -6,12 +8,16 @@ const bridge = globalThis.PluginPageContext;
 let lang = navigator.language.startsWith('zh') ? 'zh' : 'en';
 let selected = null, detail = null, generation = 0;
 let busy = false, connected = null, tasks = [], sessions = [];
-let historyKey, sessionKey;
+let historyKey, sessionKey, conversationId = null;
 const drafts = new Map();
 let draftSession = '';
 const t = key => messages[lang][key] || key;
 const active = task => task.status === 'queued' || task.status === 'running';
 const agentName = agent => agent === 'claude' ? 'Claude Code' : 'Codex';
+
+const language = picker($('language'), $('language-menu'), [['zh', '中文'], ['en', 'English']]);
+const agentPicker = picker($('agent'), $('agent-menu'), [['codex', 'Codex'], ['claude', 'Claude Code']]);
+const sessionPicker = picker($('sessions'), $('sessions-menu'), [], false);
 
 function formatDate(epoch, full = false) {
   return new Date(epoch * 1000).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-GB', {
@@ -22,16 +28,18 @@ function formatDate(epoch, full = false) {
 
 function translate() {
   document.documentElement.lang = lang;
-  $('language').value = lang;
+  language.set(lang);
   document.querySelectorAll('[data-i18n]').forEach(el => {el.textContent = t(el.dataset.i18n);});
   for (const id of ['language', 'session', 'sessions', 'prompt', 'agent', 'history', 'workspace']) {
     $(id).setAttribute('aria-label', t(id));
+    if (['language', 'sessions', 'agent'].includes(id)) $(id + '-menu').setAttribute('aria-label', t(id));
   }
   $('session').placeholder = t('session');
   $('workspace').placeholder = t('workspace');
   $('prompt').placeholder = t('prompt');
   renderList();
   renderDetail();
+  if (detail) renderTurns($('turns'), detail.turns || [], t, formatDate);
 }
 
 function renderList() {
@@ -44,26 +52,24 @@ function renderList() {
   const optionsKey = JSON.stringify([lang, options]);
   if (optionsKey !== sessionKey) {
     sessionKey = optionsKey;
-    $('sessions').replaceChildren(...['', ...options].map(value => {
-      const option = document.createElement('option');
-      option.value = value;
-      option.textContent = value || t('allSessions');
-      return option;
-    }));
+    sessionPicker.options(['', ...options].map(value => [value, value || t('allSessions')]));
   }
-  $('sessions').value = sid;
+  sessionPicker.set(sid);
 
   // Keep keyboard focus and scroll position stable during updates.
   const key = JSON.stringify([lang, sid, selected, visible.map(r => [r.id, r.status])]);
   if (key === historyKey) return;
   historyKey = key;
-  $('count').textContent = visible.length;
+  const groups = conversations(visible);
+  updateSubmit();
+  $('count').textContent = groups.length;
   $('no-history').hidden = visible.length > 0;
-  $('history').replaceChildren(...visible.map(r => {
+  $('history').replaceChildren(...groups.map(group => {
+    const r = group.last;
     const button = document.createElement('button');
     button.type = 'button';
-    button.setAttribute('aria-pressed', String(r.id === selected));
-    if (r.id === selected) button.id = 'selected-task';
+    button.setAttribute('aria-pressed', String(group.ids.has(selected)));
+    if (group.ids.has(selected)) button.id = 'selected-task';
     const status = document.createElement('span');
     status.className = 'state';
     status.dataset.status = r.status;
@@ -71,7 +77,7 @@ function renderList() {
     const time = document.createElement('time');
     time.textContent = formatDate(r.created);
     const title = document.createElement('strong');
-    title.textContent = r.instruction;
+    title.textContent = group.first.instruction;
     const source = document.createElement('small');
     source.textContent = agentName(r.agent) + (sid ? '' : '  ·  ' + r.sid);
     if (r.workspace) {
@@ -82,9 +88,42 @@ function renderList() {
     button.onclick = () => {
       switchSession(r.sid, r.id, r);
     };
-    return button;
+    const row = document.createElement('div');
+    row.className = 'history-row';
+    button.className = 'history-open';
+    const remove = document.createElement('button');
+    remove.className = 'history-delete';
+    remove.type = 'button';
+    remove.title = t('deleteChat');
+    remove.setAttribute('aria-label', remove.title + ' · ' + group.first.instruction);
+    remove.disabled = tasks.some(item => group.ids.has(item.id) && active(item));
+    remove.onclick = () => confirmDelete(group);
+    row.replaceChildren(button, remove);
+    return row;
   }));
 }
+
+function updateSubmit() {
+  $('submit').disabled = busy;
+}
+
+let fresh = false;
+function setFresh(value) {
+  fresh = value;
+  $('new-session').dataset.pending = String(value);
+}
+
+$('new-session').onclick = () => {
+  if (conversationId) {
+    saveDraft();
+    conversationId = null;
+    $('prompt').value = '';
+  }
+  setFresh(true);
+  $('error').textContent = '';
+  select(null);
+  $(draftSession ? 'prompt' : 'session').focus();
+};
 
 function renderDetail() {
   $('detail').hidden = !detail;
@@ -105,14 +144,20 @@ function renderDetail() {
   $('task-time').textContent = formatDate(r.created, true);
   $('failure').hidden = !(r.status === 'failed' && r.failure);
   if (!$('failure').hidden) {
-    $('failure').textContent = t(r.failure) +
-      (Number.isInteger(r.exit_code) ? ' (' + t('exitCode') + ' ' + r.exit_code + ')' : '');
+    $('failure').textContent = failureText(r, t);
   }
   if ($('instruction').textContent !== r.instruction) $('instruction').textContent = r.instruction;
   if (!r.lastSeq) $('output').textContent = t(active(r) ? 'waiting' : 'noOutput');
 }
 
+function scrollLatest() {
+  const reader = $('reader');
+  reader.scrollTop = reader.scrollHeight;
+}
+
 function appendOutput(firstSeq, messages) {
+  const reader = $('reader');
+  const follow = reader.scrollHeight - reader.scrollTop - reader.clientHeight < 64;
   const output = $('output');
   // Each message occupies one text node, including its leading newline.
   if (firstSeq > 1) $('truncated').hidden = false;
@@ -132,30 +177,37 @@ function appendOutput(firstSeq, messages) {
     if (message.clipped) $('truncated').hidden = false;
     detail.lastSeq = message.seq;
   }
+  if (follow) scrollLatest();
 }
 
 function draft() {
   return {instruction: $('prompt').value, agent: $('agent').value || 'codex',
-    workspace: $('workspace').hidden ? '' : $('workspace').value.trim(), new_session: !!$('new-session').checked};
+    workspace: $('workspace').hidden ? '' : $('workspace').value.trim(), new_session: fresh};
+}
+
+function draftKey() {
+  return JSON.stringify([draftSession, conversationId]);
+}
+
+function saveDraft() {
+  const previous = draft();
+  if (previous.instruction) drafts.set(draftKey(), previous);
+  else drafts.delete(draftKey());
 }
 
 function switchSession(value, id = null, task = null) {
   const sid = value.trim();
-  if (sid !== draftSession) {
-    const previous = draft();
-    if (previous.instruction) drafts.set(draftSession, previous);
-    else drafts.delete(draftSession);
+  const next = task?.conversation_id ?? null;
+  if (sid !== draftSession || next !== conversationId || task) {
+    const pendingNew = fresh && !$('prompt').value;
+    saveDraft();
     draftSession = sid;
-    const saved = drafts.get(sid);
+    conversationId = next;
+    const saved = drafts.get(draftKey());
     $('prompt').value = saved?.instruction || '';
-    $('agent').value = saved?.agent || 'codex';
-    $('workspace').value = saved?.workspace || '';
-    $('new-session').checked = !!saved?.new_session;
-  }
-  if (task && !$('prompt').value) {
-    $('agent').value = task.agent;
-    $('workspace').value = $('workspace').hidden ? '' : (task.requested_workspace || '');
-    $('new-session').checked = false;
+    agentPicker.set(task?.agent || saved?.agent || 'codex');
+    $('workspace').value = $('workspace').hidden ? '' : (task?.requested_workspace ?? saved?.workspace ?? '');
+    setFresh(!task && (saved?.new_session ?? pendingNew));
   }
   $('session').value = value;
   select(id);
@@ -164,6 +216,7 @@ function switchSession(value, id = null, task = null) {
 function resetSelection(id) {
   generation++;
   selected = id;
+  if (!id) { conversationId = null; setFresh(true); }
   detail = null;
   $('reader').scrollTop = 0;
   renderList();
@@ -192,12 +245,17 @@ function update(data) {
       const index = tasks.findIndex(r => r.id === task.id);
       if (index < 0) tasks.unshift(task);
       else tasks[index] = task;
+      if (detail?.turns?.length && task.id !== selected && task.conversation_id === detail.conversation_id &&
+          task.created < detail.created && !active(task)) subscribe(selected);
       if (detail?.id === task.id) {
         Object.assign(detail, task, {instruction: detail.instruction});
         renderDetail();
       }
       break;
     }
+    case 'deleted':
+      removeConversation(data.conversation_id);
+      return;
     case 'removed':
       tasks = tasks.filter(r => r.id !== data.id);
       if (selected === data.id) select(null);
@@ -209,9 +267,11 @@ function update(data) {
       if (data.detail.id !== selected) return;
       const {messages, ...task} = data.detail;
       detail = {...task, lastSeq: 0};
+      renderTurns($('turns'), task.turns || [], t, formatDate);
       $('truncated').hidden = true;
       appendOutput(task.first_seq, messages);
       renderDetail();
+      scrollLatest();
       return;
     }
     case 'messages':
@@ -229,6 +289,10 @@ $('session').oninput = () => switchSession($('session').value);
 $('sessions').onchange = () => switchSession($('sessions').value);
 $('workspace').oninput = renderList;
 $('workspace').onkeydown = $('session').onkeydown = e => {
+  if (e.key === 'ArrowDown' && e.target === $('session') && !e.isComposing) {
+    e.preventDefault();
+    sessionPicker.open();
+  }
   if (e.key === 'Enter' && !e.isComposing) e.preventDefault();
 };
 $('language').onchange = () => { lang = $('language').value; translate(); };
@@ -249,23 +313,67 @@ $('compose').onsubmit = async e => {
     return;
   }
   const submitted = draft();
-  busy = $('submit').disabled = true;
+  const key = draftKey();
+  busy = $('submit').disabled = $('new-session').disabled = true;
   try {
-    const r = await api('/tasks', {sid, ...submitted, queue: true});
-    if (draftSession === sid && JSON.stringify(draft()) === JSON.stringify(submitted)) {
+    const r = await api('/tasks', {sid, ...submitted, queue: true, conversation_id: conversationId ?? undefined});
+    if (draftKey() === key && JSON.stringify(draft()) === JSON.stringify(submitted)) {
       $('prompt').value = '';
-      $('new-session').checked = false;
     }
-    if (JSON.stringify(drafts.get(sid)) === JSON.stringify(submitted)) drafts.delete(sid);
+    if (submittedGeneration === generation) setFresh(false);
+    if (JSON.stringify(drafts.get(key)) === JSON.stringify(submitted)) drafts.delete(key);
     if (submittedGeneration === generation) {
+      conversationId = r.conversation_id;
       select(r.id);
     }
   } catch (err) {
     $('error').textContent = t(err.status === 400 ? 'invalidTask' : 'error');
   } finally {
-    busy = $('submit').disabled = false;
+    busy = $('new-session').disabled = false;
+    updateSubmit();
   }
 };
+const deleteDialog = $('delete-dialog');
+let pendingDelete = null;
+
+function confirmDelete(group) {
+  const task = group.last;
+  pendingDelete = task;
+  $('delete-target').textContent = [group.first.instruction, agentName(task.agent),
+    task.sid, formatDate(task.created, true), '#' + task.id.slice(0, 8)].join(' · ');
+  $('delete-native').checked = false;
+  $('delete-scope').textContent = t(task.agent === 'codex' ? 'deleteCodex' : 'deleteClaude');
+  deleteDialog.returnValue = '';
+  deleteDialog.showModal();
+}
+
+function removeConversation(id) {
+  const removed = tasks.filter(task => task.conversation_id === id);
+  for (const task of removed) drafts.delete(JSON.stringify([task.sid, id]));
+  tasks = tasks.filter(task => task.conversation_id !== id);
+  if (id === conversationId || removed.some(task => task.id === selected)) {
+    $('prompt').value = '';
+    setFresh(true);
+    select(null);
+  } else renderList();
+}
+
+deleteDialog.onclose = async () => {
+  const task = pendingDelete;
+  pendingDelete = null;
+  if (!task || deleteDialog.returnValue !== 'delete') return;
+  const id = task.conversation_id;
+  $('error').textContent = '';
+  try {
+    await api('/conversations/' + encodeURIComponent(id) + '/delete', {
+      sid: task.sid, last_id: task.id, native: $('delete-native').checked,
+    });
+    removeConversation(id);
+  } catch (err) {
+    $('error').textContent = t(err.status === 409 ? 'deleteConflict' : err.status === 502 ? 'deleteFailed' : 'error');
+  }
+};
+
 const interrupt = $('interrupt');
 let pendingCancel = null;
 $('cancel').onclick = () => {

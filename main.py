@@ -21,6 +21,10 @@ WORKSPACE = {
     "type": "string",
     "description": "Optional workspace. Omit for the current KiraAI session directory. Relative paths use that directory, data/ uses KiraAI data, absolute paths select a project.",
 }
+CONVERSATION_ID = {
+    "type": "string",
+    "description": "Pass the exact conversation_id to resume. Omit to start a new conversation.",
+}
 NEW_SESSION = {
     "type": "boolean",
     "description": "Start a fresh CLI conversation in this workspace instead of resuming. Use when a previous CLI session is unavailable.",
@@ -119,6 +123,7 @@ class LocalCodingAgentsPlugin(BasePlugin):
             "properties": {
                 "workspace": WORKSPACE,
                 "new_session": NEW_SESSION,
+                "conversation_id": CONVERSATION_ID,
                 "task": {"type": "string", "description": "The coding task for Codex."},
             },
             "required": ["task"],
@@ -130,9 +135,10 @@ class LocalCodingAgentsPlugin(BasePlugin):
         task: str,
         workspace: str = "",
         new_session: bool = False,
+        conversation_id: str | None = None,
     ) -> str:
         return await self._submit_for_session(
-            event.sid, "codex", task, workspace, new_session
+            event.sid, "codex", task, workspace, new_session, conversation_id
         )
 
     @register.tool(
@@ -143,6 +149,7 @@ class LocalCodingAgentsPlugin(BasePlugin):
             "properties": {
                 "workspace": WORKSPACE,
                 "new_session": NEW_SESSION,
+                "conversation_id": CONVERSATION_ID,
                 "task": {
                     "type": "string",
                     "description": "The coding task for Claude Code.",
@@ -157,21 +164,33 @@ class LocalCodingAgentsPlugin(BasePlugin):
         task: str,
         workspace: str = "",
         new_session: bool = False,
+        conversation_id: str | None = None,
     ) -> str:
         return await self._submit_for_session(
-            event.sid, "claude", task, workspace, new_session
+            event.sid, "claude", task, workspace, new_session, conversation_id
         )
 
     async def _submit_for_session(
-        self, sid: str, agent: str, task: str, workspace: str, new_session: bool
+        self,
+        sid: str,
+        agent: str,
+        task: str,
+        workspace: str,
+        new_session: bool,
+        conversation_id: str | None,
     ) -> str:
         if self.panel is None:
             return "CC Bridge is not initialized."
         try:
             result = await self.panel.submit(
-                sid, agent, task, workspace=workspace, new_session=new_session
+                sid,
+                agent,
+                task,
+                workspace=workspace,
+                new_session=new_session,
+                conversation_id=conversation_id,
             )
-            return f"Submitted {agent} task {result['id']}. I will send the result when it completes."
+            return f"Submitted {agent} task {result['id']} (conversation_id={result['conversation_id']}). I will send the result when it completes."
         except ValueError as exc:
             return str(exc)
 
@@ -188,7 +207,16 @@ class LocalCodingAgentsPlugin(BasePlugin):
         return json.dumps(
             [
                 {
-                    **{k: r[k] for k in ("id", "agent", "workspace", "status")},
+                    **{
+                        k: r[k]
+                        for k in (
+                            "id",
+                            "conversation_id",
+                            "agent",
+                            "workspace",
+                            "status",
+                        )
+                    },
                     "result": task_result(r, self.max_output_chars),
                 }
                 for r in await asyncio.to_thread(self.panel.store.recent, event.sid)
@@ -197,7 +225,7 @@ class LocalCodingAgentsPlugin(BasePlugin):
 
     @register.tool(
         "append_coding_task",
-        "Queue an instruction after this chat and workspace's active task succeeds, or resume its CLI session when idle. Never injects into a running turn.",
+        "Queue an instruction. Only resume with an explicit conversation_id. Never injects into a running turn.",
         {
             "type": "object",
             "properties": {
@@ -205,6 +233,7 @@ class LocalCodingAgentsPlugin(BasePlugin):
                 "instruction": {"type": "string"},
                 "workspace": WORKSPACE,
                 "new_session": NEW_SESSION,
+                "conversation_id": CONVERSATION_ID,
             },
             "required": ["agent", "instruction"],
         },
@@ -216,6 +245,7 @@ class LocalCodingAgentsPlugin(BasePlugin):
         instruction: str,
         workspace: str = "",
         new_session: bool = False,
+        conversation_id: str | None = None,
     ) -> str:
         if self.panel is None:
             return "Plugin unavailable."
@@ -228,6 +258,7 @@ class LocalCodingAgentsPlugin(BasePlugin):
                     queue=True,
                     workspace=workspace,
                     new_session=new_session,
+                    conversation_id=conversation_id,
                 )
             )
         except ValueError as exc:
@@ -297,6 +328,7 @@ class LocalCodingAgentsPlugin(BasePlugin):
                 payload.get("queue", False),
                 workspace=payload.get("workspace", ""),
                 new_session=payload.get("new_session", False),
+                conversation_id=payload.get("conversation_id"),
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -313,6 +345,25 @@ class LocalCodingAgentsPlugin(BasePlugin):
             raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(403, str(exc)) from exc
+
+    @register.api("POST", "/conversations/{conversation_id}/delete")
+    async def conversation_delete(self, conversation_id: str, payload: dict):
+        panel = self._require_panel()
+        native = payload.get("native", False)
+        last_id = payload.get("last_id")
+        if not isinstance(native, bool) or not isinstance(last_id, str):
+            raise HTTPException(400, "Expected a task ID and a boolean native flag")
+        try:
+            await panel.delete_conversation(
+                conversation_id, payload.get("sid"), last_id, native
+            )
+        except ValueError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        return {"conversation_id": conversation_id}
 
     def _build_command(
         self, agent: str, task: str, resume: str | None = None

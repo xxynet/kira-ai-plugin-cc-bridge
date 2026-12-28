@@ -45,16 +45,18 @@ Codex 默认 `read-only`，只接受 `read-only` / `workspace-write`；Claude Co
 
 打开 KiraAI 侧栏的 **CC 任务面板**。页面与全部 API 使用宿主默认 JWT / 会话 Cookie 鉴权，没有额外插件口令、URL 凭据或公开流。面板面向**管理员/操作员**，宿主管理员可查看白名单内的所有聊天，并不提供多租户用户隔离授权。
 
-1. 选择或输入白名单内的 KiraAI 会话 ID，并选择代理。使用 `*` 时需要明确输入目标聊天 ID。
-2. 提交指令后，在左侧查看任务历史；选择任务，在右侧查看状态和增量助手输出。
-3. 在同一聊天和目录中追加指令时，当前任务成功后由同一代理执行下一轮。选择历史任务可查看实际目录，输入框无草稿时会带入该任务的代理和目录。CLI 会话失效或缺少 ID 时，勾选**新对话**或传入 `new_session=true` 重新开始。
+1. 选择或输入允许使用的 KiraAI 会话 ID，选择 Codex 或 Claude Code。
+2. 点击**新会话**开始独立对话，首次发送时生成持久化的对话 ID。
+3. 点击任意历史对话，恢复对应的执行器、工作目录和草稿。重启后仍可续接该对话上次成功建立的 CLI 线程。首轮失败可在原对话重试。更换执行器或目录时请点击**新会话**。
 4. **主动中断并清空队列**会终止 CLI 进程树并取消该聊天在此目录的待执行指令。失败、超时也会清空队列。取消不回滚已产生的文件修改，请审阅后再明确提交。
+
+点击历史对话上的垃圾桶按钮，可删除该对话在 CC Bridge 中的消息及会话关联。运行中或排队中的对话不能删除。勾选可选项后，还会通过 `codex delete --force` 永久删除关联的 Codex 本地会话，或删除 Claude Code 在 `projects` 下的聊天正文文件，包括已记录的失败尝试。CLI 删除可能部分成功，失败时 CC Bridge 会保留该对话。备份、日志和远端历史不在删除范围内。
 
 面板通过 WebSocket `/ws/plugin/kira-ai-plugin-cc-bridge/tasks` 校验宿主会话 Cookie。连接或重连时接收一次任务摘要（每条指令最多 160 个字符），之后只推送变更和移除的任务。选中任务后接收完整指令和保留的消息，后续按序号推送新增消息。`first_seq` 表示最早保留的消息序号，`final_seq` 标识最终答复，无需重发正文。反向代理需支持 WebSocket 升级。插件不比较 Origin 和 Host。增量粒度为 CLI 助手消息事件，不是逐 token；不展示工具参数、推理事件或原始 stderr。CLI 没有输出时仍可能正在运行。没有交互终端、审批弹窗、自动提交或自动回滚。
 
-新增 LLM 原生工具：`coding_task_status()` 仅查询当前聊天；`append_coding_task(agent, instruction, workspace="")` 明确排队/续接；`cancel_coding_task(workspace="")` 仅中断当前聊天在指定目录的任务。原提交工具仍拒绝相同聊天与目录内第二个运行任务，不会悄悄排队。完成、失败、超时及运行中取消的任务向原聊天发送限量通知；执行前取消的排队任务不分别发通知。通知最多等待 5 秒，失败不重放，重启也不补发。
+新增 LLM 原生工具：`coding_task_status()` 仅查询当前聊天；`append_coding_task(agent, instruction, workspace="")` 用于排队，续聊时需传入状态查询返回的 `conversation_id`；`cancel_coding_task(workspace="")` 仅中断当前聊天在指定目录的任务。原提交工具仍拒绝相同聊天与目录内第二个运行任务，不会悄悄排队。完成、失败、超时及运行中取消的任务向原聊天发送限量通知；执行前取消的排队任务不分别发通知。通知最多等待 5 秒，失败不重放，重启也不补发。
 
-调度器只保留排队和运行中的任务，历史按需从 SQLite 读取。WebSocket 首次发送 snapshot，后续通过 task、messages 和 removed 事件更新任务、追加消息和移除历史。选中任务后返回 detail，任务不存在或不可见时返回 missing。
+调度器只保留排队和运行中的任务，历史按需从 SQLite 读取。WebSocket 首次发送 snapshot，后续通过 task、messages 和 deleted 事件更新任务、追加消息和移除历史。选中任务后返回 detail，任务不存在或不可见时返回 missing。
 
 ## API 与安全边界
 
@@ -66,12 +68,13 @@ Codex 默认 `read-only`，只接受 `read-only` / `workspace-write`；Claude Co
 
 | 方法与路径 | 行为 |
 | --- | --- |
-| `POST /tasks` | `{"sid":"qq:dm:1","agent":"codex","instruction":"...","workspace":"","queue":false,"new_session":false}` 返回任务 ID、排队状态和实际工作目录。 |
+| `POST /conversations/{conversation_id}/delete` | 传入 `sid`、最新任务 ID `last_id` 和可选的 `native`（默认为 `false`）。 |
+| `POST /tasks` | `{"sid":"qq:dm:1","agent":"codex","instruction":"...","workspace":"","queue":false,"new_session":false}` 返回任务 ID、`conversation_id`、排队状态和工作目录。传入 `conversation_id` 续接指定对话。省略 ID 时总是新建对话。传入 `new_session=true` 可新建对话，不能同时指定对话 ID。 |
 | `POST /tasks/{id}/cancel` | 停止对应聊天在此目录的运行任务并清空队列，已结束 ID 返回 409。 |
 
-任务历史和 CLI 会话 ID 保存在插件数据目录的 `bridge.sqlite3` 中。`messages` 表按任务和序号记录可见助手消息，成功时将最后一条标为最终答复。失败和取消原因记录在任务上。历史达到上限后优先移除最早结束的任务。面板不扫描工作目录中的文件。待执行原始提示仅放内存，不由插件持久化；历史中保存经过脱敏的指令、输出和结果。脱敏无法识别所有秘密，请勿提交凭据；工作区和 CLI 原生会话记录不经过脱敏。输出按纯文本渲染，不执行 HTML。
+任务历史和 CLI 会话 ID 保存在插件数据目录的 `conversations.sqlite3` 中。`messages` 表按任务和序号记录可见助手消息，成功时将最后一条标为最终答复。失败和取消原因记录在任务上。任务历史保留至主动删除对话。面板不扫描工作目录中的文件。待执行原始提示仅放内存，不由插件持久化；历史中保存经过脱敏的指令、输出和结果。脱敏无法识别所有秘密，请勿提交凭据；工作区和 CLI 原生会话记录不经过脱敏。输出按纯文本渲染，不执行 HTML。
 
-每条指令最多 16000 字符，同一聊天与目录最多 9 个运行或排队任务，全局最多 32 个。历史保留 100 条，淘汰历史不影响 CLI 续接。每个任务在 100000 字符内保留最近 1000 条消息，单条最多 50000 字符。面板会提示历史省略或内容截断。单个 JSONL 事件超过 8 MiB 时任务明确报错。CLI 原生会话记录由管理员另行管理。
+每条指令最多 16000 字符，同一聊天与目录最多 9 个运行或排队任务，全局最多 32 个。每个任务在 100000 字符内保留最近 1000 条消息，单条最多 50000 字符。面板会提示历史省略或内容截断。单个 JSONL 事件超过 8 MiB 时任务明确报错。CLI 原生会话记录由管理员另行管理。
 
 取消、超时或卸载插件时，Windows 使用 `taskkill /T /F`，Linux 和 macOS 向进程组发送 SIGTERM，两秒后仍未退出则发送 SIGKILL。脱离进程组、Windows 上 CLI 已先行退出或宿主崩溃时，子进程可能继续运行。重启时未完成的任务标为 interrupted，不会重放。未保存的输出可能丢失，已写入的文件不会回滚。仅授权可信会话，并检查 CLI 权限和工作目录中的敏感文件。
 
